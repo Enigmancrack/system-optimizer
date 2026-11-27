@@ -41,6 +41,7 @@ impl Capability {
 /// What the machine can actually do, discovered at startup.
 #[derive(Debug, Clone)]
 pub struct HardwareProfile {
+    pub system: crate::system::SystemInfo,
     pub os: &'static str,
     pub arch: &'static str,
     pub cpu_model: String,
@@ -94,7 +95,7 @@ impl HardwareProfile {
             "{{\"os\":\"{}\",\"arch\":\"{}\",\"cpu\":{{\"model\":\"{}\",\"vendor\":\"{}\",\
 \"threads\":{},\"physical_cores\":{},\"governor\":{},\"governors\":[{}]}},\
 \"memory\":{{\"total_mb\":{},\"swap_mb\":{}}},\"recommended_profile\":\"{}\",\
-\"capabilities\":[{}]}}",
+\"system\":{},\"capabilities\":[{}]}}",
             self.os,
             self.arch,
             escape(&self.cpu_model),
@@ -109,6 +110,7 @@ impl HardwareProfile {
             self.ram_total_mb,
             self.swap_total_mb,
             self.recommended_profile(),
+            self.system.to_json(),
             caps
         )
     }
@@ -155,6 +157,7 @@ impl HardwareProfile {
             self.recommended_profile(),
             text(lang, Msg::Recommended)
         ));
+        out.push_str(&self.system.to_text());
         for c in &self.capabilities {
             out.push_str(&format!(
                 "  {:<14} {}  {}\n",
@@ -405,13 +408,15 @@ pub fn detect() -> HardwareProfile {
         capabilities.push(Capability::no("sysctl", "no procfs"));
     }
 
+    let phys = physical_cores(threads);
     HardwareProfile {
+        system: crate::system::collect(threads, phys, ram_total_mb),
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         cpu_model,
         cpu_vendor,
         threads,
-        physical_cores: physical_cores(threads),
+        physical_cores: phys,
         ram_total_mb,
         swap_total_mb,
         governor,

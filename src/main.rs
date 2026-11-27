@@ -30,6 +30,7 @@ mod i18n;
 mod ram;
 mod sampler;
 mod sysfs;
+mod system;
 
 use std::env;
 use std::path::PathBuf;

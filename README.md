@@ -25,6 +25,24 @@ system-optimizer 4.2 — linux x86_64
 
 `--json` gives the same data, never translated, for scripts.
 
+## What it notices
+
+Beyond the CPU profile, `detect` reads what decides whether a tweak is even
+worth doing and turns the surprises into plain sentences:
+
+```
+system  Kali GNU/Linux Rolling / kernel 7.2.15 / systemd
+cpu     aes avx2 bmi2 sse4_2 / smt on / hybrid no / numa 1
+disk    nvme0n1 931 GB ssd/nvme
+advice  transparent hugepages = always: measurable latency spikes in some games
+advice  gamemoderun not installed: it already does governor + priority per game
+```
+
+Distro and kernel, init system, CPU features (AVX2/AVX-512/SMT, hybrid P+E
+cores), NUMA nodes, transparent hugepages, zswap, storage type and size per
+disk, and whether `gamemoderun`/`thermald` are installed. Every fact is also in
+`--json`.
+
 ## Features
 
 | feature | what it does | requires |
