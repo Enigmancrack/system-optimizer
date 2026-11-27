@@ -72,6 +72,12 @@ system-optimizerd detect --lang cs      # also: de, es
 SO_LANG=de system-optimizerd detect
 ```
 
+> **Windows disclaimer.** The PowerShell agent (`windows/agent.ps1`) has never
+> been executed on a real Windows machine — it parses, and CI runs
+> install/uninstall, but the actual behaviour is unverified. Run
+> `powershell -File agent.ps1 -Once` first and read the output. The Linux
+> daemon is the tested path.
+
 ## Compatibility
 
 | OS | daemon | detection |

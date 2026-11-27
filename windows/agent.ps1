@@ -168,6 +168,7 @@ function Invoke-Tick($Hw, [string]$Requested) {
 
 # ── main ────────────────────────────────────────────────────────────────────
 $hw = Get-Hardware
+Write-Log "DISCLAIMER: untested on real Windows - treat the first run as a test"
 Write-Log "system-optimizer $($script:Version) on $($hw.os)"
 Write-Log ("detect: {0} | {1}c/{2}t | {3} GB | gpu {4} | battery {5}" -f `
         $hw.cpu, $hw.cores, $hw.threads, $hw.ram_gb, $hw.gpu, $hw.battery)

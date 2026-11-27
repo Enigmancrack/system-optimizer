@@ -29,6 +29,17 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+Write-Host ''
+Write-Host '  DISCLAIMER' -ForegroundColor Yellow
+Write-Host '  This Windows agent has never been run on a real Windows machine.' -ForegroundColor Yellow
+Write-Host '  It parses and the CI runs install/uninstall, but the behaviour' -ForegroundColor Yellow
+Write-Host '  (power scheme switching, priority, WMI thermal read) is unverified.' -ForegroundColor Yellow
+Write-Host '  First run: powershell -NoProfile -File agent.ps1 -Once' -ForegroundColor Yellow
+Write-Host '  and check that it reports your hardware and one PROFILE change.' -ForegroundColor Yellow
+Write-Host '  Uninstall at any time: .\install.ps1 -Uninstall' -ForegroundColor Yellow
+Write-Host ''
+
 $TaskName = 'system-optimizer-agent'
 $Script = Join-Path $PSScriptRoot 'agent.ps1'
 $LogDir = Join-Path $env:LOCALAPPDATA 'system-optimizer'

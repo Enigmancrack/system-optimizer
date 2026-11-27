@@ -67,8 +67,11 @@ cd windows
 It runs `powershell.exe -NoProfile -WindowStyle Hidden -File agent.ps1`, keeps
 `%LOCALAPPDATA%\system-optimizer\status.json` and restores Balanced on exit.
 
-**Status: scripts parse (`pwsh -NoProfile -File` syntax check in CI) but have
-not been executed on a real Windows machine.** Treat the first run as a test:
+**STATUS: UNVERIFIED.** The scripts parse (`pwsh` syntax check in CI) and CI
+runs install/uninstall on `windows-latest`, but no human has run the agent on a
+real Windows desktop and watched the power scheme change. Treat `-Once` as the
+acceptance test; if it prints hardware and one `PROFILE:` line, the basic path
+works. Nothing here is covered by a test that asserts behaviour. Treat the first run as a test:
 `powershell -File agent.ps1 -Once` should print the detected hardware, the
 capability line and one `PROFILE:` change.
 
