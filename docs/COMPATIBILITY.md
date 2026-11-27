@@ -41,20 +41,39 @@ machine produced which behaviour.
 Verified on: Intel i5-8350U (8 threads / 4 cores), 16 GB RAM, `intel_pstate`
 with `powersave`/`performance`, EPP and coretemp present.
 
-## Windows — not supported yet
+## Windows — via the PowerShell agent
 
-The service layer writes Linux sysfs and sysctl; there is no equivalent code
-path. Porting needs:
+Windows has no sysfs, so the Rust daemon is not used there. The same policy is
+implemented in `windows/agent.ps1` against what Windows actually offers:
 
-1. a `platform` trait with `governor`, `epp`, `sysctl`, `ram`, `thermal`, `process_scan`;
-2. a Windows backend: power scheme + overlay via `powrprof`, process priority via
-   `SetPriorityClass`, temperature via WMI `MSAcpi_ThermalZoneTemperature` (often
-   absent on desktops), process scan via `Toolhelp32`;
-3. capability probes that return `unsupported` where Windows has no equivalent —
-   there is no sysfs, so half the profile simply does not exist.
+| idea | Linux | Windows |
+|---|---|---|
+| profile | cpufreq governor + EPP | power scheme via `powercfg` |
+| game watch | `/proc` scan | `Get-Process`, same name list |
+| temperature guard | thermal zones | WMI `MSAcpi_ThermalZoneTemperature` (absent on many desktops — then the guard is off) |
+| process boost | cgroup/priority | `ProcessPriorityClass.High` |
+| RAM relief | `drop_caches` | **not possible** — reported `ram_relief=no` |
+| baseline sysctl | `/etc/sysctl.d` | **not applicable** |
 
-`detect` on Windows currently reports `unsupported` for every capability rather
-than inventing numbers.
+Install as a background process (no service, no admin shell):
+
+```powershell
+cd windows
+.\install.ps1                 # scheduled task at logon, hidden window
+.\install.ps1 -Profile performance
+.\install.ps1 -Uninstall
+```
+
+It runs `powershell.exe -NoProfile -WindowStyle Hidden -File agent.ps1`, keeps
+`%LOCALAPPDATA%\system-optimizer\status.json` and restores Balanced on exit.
+
+**Status: scripts parse (`pwsh -NoProfile -File` syntax check in CI) but have
+not been executed on a real Windows machine.** Treat the first run as a test:
+`powershell -File agent.ps1 -Once` should print the detected hardware, the
+capability line and one `PROFILE:` change.
+
+The Rust `detect` command on Windows still reports `unsupported` for the
+Linux-only capabilities instead of inventing numbers.
 
 ## macOS — not supported yet
 

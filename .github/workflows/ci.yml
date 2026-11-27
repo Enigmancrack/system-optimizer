@@ -22,3 +22,17 @@ jobs:
       - name: hardware probe (linux)
         if: runner.os == 'Linux'
         run: cargo run --release -- detect --json
+      - name: powershell syntax
+        shell: pwsh
+        run: |
+          foreach ($f in 'windows/agent.ps1','windows/install.ps1') {
+            [void][scriptblock]::Create((Get-Content -Raw $f))
+            Write-Host "$f parses"
+          }
+      - name: agent smoke (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cd windows
+          ./install.ps1 -Profile balanced
+          ./install.ps1 -Uninstall

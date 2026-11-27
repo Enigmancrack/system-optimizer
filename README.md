@@ -77,7 +77,7 @@ SO_LANG=de system-optimizerd detect
 | OS | daemon | detection |
 |---|---|---|
 | Linux | yes (sysfs/sysctl, systemd unit) | yes |
-| Windows | **not yet** — the service layer is Linux-only | no (returns `unsupported`, never guesses) |
+| Windows | **yes** via `windows/agent.ps1` (power scheme, watcher, priority, temp guard; no RAM relief) | no (returns `unsupported`, never guesses) |
 | macOS | not yet | no |
 
 The tool refuses to pretend: a capability that is missing is reported as `no`
