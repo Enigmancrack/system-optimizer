@@ -1,0 +1,21 @@
+[package]
+name = "system-optimizer"
+version = "0.1.0"
+edition = "2021"
+description = "Hardware-aware CPU/RAM profile manager for games and heavy workloads"
+license = "MIT"
+repository = "https://github.com/Enigmancrack/system-optimizer"
+keywords = ["cpu", "performance", "governor", "gaming", "linux"]
+categories = ["system-tools"]
+
+[[bin]]
+name = "system-optimizerd"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[dependencies]

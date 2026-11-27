@@ -1,0 +1,18 @@
+[Unit]
+Description=System-Optimizer v4 - 24/7 vykonovy manazer (profily, watchdog, monitoring)
+Documentation=file:///home/enigma/projekty/system-optimizer/README.md
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/system-optimizerd
+Restart=always
+RestartSec=3
+RuntimeDirectory=system-optimizer
+RuntimeDirectoryMode=0755
+Nice=-5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=3
+
+[Install]
+WantedBy=multi-user.target

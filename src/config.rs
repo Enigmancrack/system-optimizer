@@ -1,0 +1,377 @@
+//! Načtení a validace konfigurace (/etc/system-optimizer/config.conf).
+//! Formát: sekce [general] / [baseline] / [watch], řádky `key = value`, komentáře #.
+//! Vadné řádky se přeskočí s varováním — démon nikdy nespadne kvůli configu.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone)]
+pub struct WatchRule {
+    pub id: String,
+    pub profile: String,
+    pub patterns: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub interval_ms: u64,
+    pub default_profile: String,
+    pub normalize_on_start: bool,
+    pub dry_run: bool,
+    pub socket_group: String,
+    pub log_lines: usize,
+    pub temp_limit_c: f64,
+    pub temp_recover_c: f64,
+    pub thermal_source: String,
+    pub thermal_max_pct: u8,
+    pub throttle_hold_s: u64,
+    pub auto_enabled: bool,
+    pub auto_profile: String,
+    pub auto_enter_pct: f64,
+    pub auto_enter_core_pct: f64,
+    pub auto_enter_s: u64,
+    pub auto_exit_pct: f64,
+    pub auto_exit_core_pct: f64,
+    pub auto_exit_s: u64,
+    pub auto_min_hold_s: u64,
+    pub auto_cooldown_s: u64,
+    pub baseline_apply: bool,
+    pub baseline_reapply_s: u64,
+    pub disk_device: String,
+    pub ram_enabled: bool,
+    pub ram_min_avail_pct: f64,
+    pub ram_psi_limit: f64,
+    pub ram_cooldown_s: u64,
+    pub ram_drop_mode: u8,
+    pub ram_compact: bool,
+    pub ram_pause_in_performance: bool,
+    pub sysctl: Vec<(String, String)>,
+    pub watch: Vec<WatchRule>,
+    pub runtime_dir: PathBuf,
+}
+
+fn watch(id: &str, profile: &str, patterns: &[&str]) -> WatchRule {
+    WatchRule {
+        id: id.to_string(),
+        profile: profile.to_string(),
+        patterns: patterns.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+impl Config {
+    /// Vestavěné výchozí hodnoty (použijí se i při chybějícím configu).
+    pub fn defaults(runtime_dir: PathBuf) -> Config {
+        Config {
+            interval_ms: 500,
+            default_profile: "normal".to_string(),
+            normalize_on_start: true,
+            dry_run: false,
+            socket_group: "enigma".to_string(),
+            log_lines: 50,
+            temp_limit_c: 85.0,
+            temp_recover_c: 80.0,
+            thermal_source: "throttle".to_string(),
+            thermal_max_pct: 70,
+            throttle_hold_s: 60,
+            auto_enabled: true,
+            auto_profile: "boost".to_string(),
+            auto_enter_pct: 70.0,
+            auto_enter_core_pct: 90.0,
+            auto_enter_s: 3,
+            auto_exit_pct: 40.0,
+            auto_exit_core_pct: 50.0,
+            auto_exit_s: 20,
+            auto_min_hold_s: 15,
+            auto_cooldown_s: 10,
+            baseline_apply: true,
+            baseline_reapply_s: 300,
+            disk_device: "sda".to_string(),
+            ram_enabled: true,
+            ram_min_avail_pct: 10.0,
+            ram_psi_limit: 5.0,
+            ram_cooldown_s: 120,
+            ram_drop_mode: 1,
+            ram_compact: true,
+            ram_pause_in_performance: true,
+            sysctl: vec![
+                ("vm.swappiness".into(), "10".into()),
+                ("vm.vfs_cache_pressure".into(), "50".into()),
+                ("vm.dirty_ratio".into(), "20".into()),
+                ("vm.dirty_background_ratio".into(), "5".into()),
+                ("kernel.numa_balancing".into(), "0".into()),
+                ("net.ipv4.tcp_fin_timeout".into(), "15".into()),
+                ("net.core.rmem_max".into(), "4194304".into()),
+                ("net.core.wmem_max".into(), "4194304".into()),
+                ("net.ipv4.tcp_slow_start_after_idle".into(), "0".into()),
+            ],
+            watch: vec![
+                watch(
+                    "steam",
+                    "performance",
+                    &["ubuntu12_32/steam", "steamrt64/steam", "Steam/steam.sh"],
+                ),
+                watch(
+                    "mc",
+                    "performance",
+                    &[
+                        "starter-core.jar",
+                        "original-TLauncher",
+                        "net.minecraft",
+                        ".minecraft/",
+                    ],
+                ),
+                watch("dummynation", "performance", &["Dummynation"]),
+            ],
+            runtime_dir,
+        }
+    }
+
+    pub fn load(path: &Path, runtime_dir: PathBuf) -> Config {
+        let mut c = Config::defaults(runtime_dir);
+        let text = match fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!(
+                    "[so] config {} nelze číst ({e}) — používám vestavěné výchozí hodnoty",
+                    path.display()
+                );
+                return c;
+            }
+        };
+        let mut section = String::new();
+        let mut watch_cleared = false;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_lowercase();
+                continue;
+            }
+            let (key, val) = match line.split_once('=') {
+                Some((k, v)) => (k.trim(), strip_inline_comment(v)),
+                None => continue,
+            };
+            match section.as_str() {
+                "general" => match key {
+                    "interval_ms" => {
+                        c.interval_ms = val
+                            .parse::<u64>()
+                            .unwrap_or(c.interval_ms)
+                            .clamp(100, 60000)
+                    }
+                    "default_profile" => {
+                        if crate::sysfs::valid_profile(val) {
+                            c.default_profile = val.to_string();
+                        }
+                    }
+                    "normalize_on_start" => {
+                        c.normalize_on_start = parse_bool(val, c.normalize_on_start)
+                    }
+                    "dry_run" => c.dry_run = parse_bool(val, c.dry_run),
+                    "socket_group" => c.socket_group = val.to_string(),
+                    "log_lines" => {
+                        c.log_lines = val.parse::<usize>().unwrap_or(c.log_lines).clamp(5, 1000)
+                    }
+                    "temp_limit_c" => c.temp_limit_c = val.parse::<f64>().unwrap_or(c.temp_limit_c),
+                    "thermal_source" => {
+                        if matches!(val, "throttle" | "temp" | "both") {
+                            c.thermal_source = val.to_string()
+                        }
+                    }
+                    "thermal_max_pct" => {
+                        c.thermal_max_pct = val.parse::<u8>().unwrap_or(c.thermal_max_pct).min(100)
+                    }
+                    "throttle_hold_s" => {
+                        c.throttle_hold_s = val
+                            .parse::<u64>()
+                            .unwrap_or(c.throttle_hold_s)
+                            .clamp(10, 3600)
+                    }
+                    "temp_recover_c" => {
+                        c.temp_recover_c = val.parse::<f64>().unwrap_or(c.temp_recover_c)
+                    }
+                    "baseline_reapply_s" => {
+                        c.baseline_reapply_s =
+                            val.parse::<u64>().unwrap_or(c.baseline_reapply_s).max(10)
+                    }
+                    "disk_device" => c.disk_device = val.to_string(),
+                    _ => {}
+                },
+                "baseline" => match key {
+                    "apply" => c.baseline_apply = parse_bool(val, c.baseline_apply),
+                    "reapply_s" => {
+                        c.baseline_reapply_s =
+                            val.parse::<u64>().unwrap_or(c.baseline_reapply_s).max(10)
+                    }
+                    "sysctl" => {
+                        c.sysctl.clear();
+                        for part in val.split(';') {
+                            let part = part.trim();
+                            if part.is_empty() {
+                                continue;
+                            }
+                            if let Some((k, v)) = part.split_once('=') {
+                                let k = k.trim();
+                                let v = v.trim();
+                                if valid_key(k) && valid_val(v) {
+                                    c.sysctl.push((k.to_string(), v.to_string()));
+                                } else {
+                                    eprintln!(
+                                        "[so] config: ignoruji neplatný sysctl záznam: {part}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                "auto" => match key {
+                    "enabled" => c.auto_enabled = parse_bool(val, c.auto_enabled),
+                    "profile" => {
+                        if crate::sysfs::valid_profile(val) {
+                            c.auto_profile = val.to_string();
+                        }
+                    }
+                    "enter_pct" => {
+                        c.auto_enter_pct = val
+                            .parse::<f64>()
+                            .unwrap_or(c.auto_enter_pct)
+                            .clamp(1.0, 100.0)
+                    }
+                    "enter_core_pct" => {
+                        c.auto_enter_core_pct = val
+                            .parse::<f64>()
+                            .unwrap_or(c.auto_enter_core_pct)
+                            .clamp(1.0, 100.0)
+                    }
+                    "enter_s" => {
+                        c.auto_enter_s = val.parse::<u64>().unwrap_or(c.auto_enter_s).clamp(1, 600)
+                    }
+                    "exit_pct" => {
+                        c.auto_exit_pct = val
+                            .parse::<f64>()
+                            .unwrap_or(c.auto_exit_pct)
+                            .clamp(0.0, 100.0)
+                    }
+                    "exit_core_pct" => {
+                        c.auto_exit_core_pct = val
+                            .parse::<f64>()
+                            .unwrap_or(c.auto_exit_core_pct)
+                            .clamp(0.0, 100.0)
+                    }
+                    "exit_s" => {
+                        c.auto_exit_s = val.parse::<u64>().unwrap_or(c.auto_exit_s).clamp(1, 3600)
+                    }
+                    "min_hold_s" => {
+                        c.auto_min_hold_s = val
+                            .parse::<u64>()
+                            .unwrap_or(c.auto_min_hold_s)
+                            .clamp(0, 600)
+                    }
+                    "cooldown_s" => {
+                        c.auto_cooldown_s = val
+                            .parse::<u64>()
+                            .unwrap_or(c.auto_cooldown_s)
+                            .clamp(0, 600)
+                    }
+                    _ => {}
+                },
+                "ram" => match key {
+                    "enabled" => c.ram_enabled = parse_bool(val, c.ram_enabled),
+                    "min_avail_pct" => {
+                        c.ram_min_avail_pct = val
+                            .parse::<f64>()
+                            .unwrap_or(c.ram_min_avail_pct)
+                            .clamp(0.5, 50.0)
+                    }
+                    "psi_limit" => {
+                        c.ram_psi_limit = val
+                            .parse::<f64>()
+                            .unwrap_or(c.ram_psi_limit)
+                            .clamp(0.0, 100.0)
+                    }
+                    "cooldown_s" => {
+                        c.ram_cooldown_s = val
+                            .parse::<u64>()
+                            .unwrap_or(c.ram_cooldown_s)
+                            .clamp(5, 86400)
+                    }
+                    "drop_mode" => {
+                        c.ram_drop_mode = val.parse::<u8>().unwrap_or(c.ram_drop_mode).min(3)
+                    }
+                    "compact" => c.ram_compact = parse_bool(val, c.ram_compact),
+                    "pause_in_performance" => {
+                        c.ram_pause_in_performance = parse_bool(val, c.ram_pause_in_performance)
+                    }
+                    _ => {}
+                },
+                "watch" => {
+                    if !watch_cleared {
+                        c.watch.clear();
+                        watch_cleared = true;
+                    }
+                    if val.is_empty() {
+                        continue;
+                    }
+                    if let Some((prof, pats)) = val.split_once(':') {
+                        let prof = prof.trim();
+                        if crate::sysfs::valid_profile(prof) {
+                            let patterns: Vec<String> = pats
+                                .split('|')
+                                .map(|p| p.trim().to_string())
+                                .filter(|p| !p.is_empty())
+                                .collect();
+                            if !patterns.is_empty() {
+                                c.watch.push(WatchRule {
+                                    id: key.to_string(),
+                                    profile: prof.to_string(),
+                                    patterns,
+                                });
+                            }
+                        } else {
+                            eprintln!("[so] config: watch {key}: neznámý profil '{prof}'");
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        c
+    }
+}
+
+/// Odstraní inline komentář (mezera + #) a okolní mezery.
+fn strip_inline_comment(v: &str) -> &str {
+    let bytes = v.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return v[..i].trim();
+        }
+    }
+    v.trim()
+}
+
+pub fn parse_bool(v: &str, d: bool) -> bool {
+    match v.to_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => d,
+    }
+}
+
+fn valid_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.len() < 96
+        && k.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        })
+}
+
+fn valid_val(v: &str) -> bool {
+    !v.is_empty() && v.len() < 128 && v.chars().all(|ch| ch.is_ascii_graphic() && ch != ';')
+}

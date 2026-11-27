@@ -1,0 +1,681 @@
+#!/bin/bash
+# system-optimizer — CLI k démonu system-optimizerd (System-Optimizer v4)
+# Pure bash + python3 (JSON + unix socket); funguje v TTY i non-TTY. LC_NUMERIC=C.
+export LC_NUMERIC=C
+
+STATUS_FILE="${SO_STATUS_FILE:-/run/system-optimizer/status.json}"
+SOCKET="${SO_SOCKET:-/run/system-optimizer/control.sock}"
+
+if [ -t 1 ]; then
+    B=$'\e[1m'; D=$'\e[2m'; R=$'\e[0m'
+    GRN=$'\e[32m'; YEL=$'\e[33m'; RED=$'\e[31m'; CYN=$'\e[36m'; MAG=$'\e[35m'
+else
+    B=""; D=""; R=""; GRN=""; YEL=""; RED=""; CYN=""; MAG=""
+fi
+
+usage() {
+    cat <<'EOF'
+system-optimizer (so) — System-Optimizer v4.2 — 24/7 výkonový manažer
+
+PŘEHLED
+  so                    kompaktní přehled (v TTY interaktivní menu)
+  so watch              živý přehled, obnova každou 1 s (Ctrl+C ukončí)
+  so why                proč běží zrovna tento profil (holdy, teplota, auto)
+  so json               celý status.json (pretty-print)
+  so version            verze démona i CLI
+
+REŽIMY
+  so turbo              TURBO: ruční performance (sticky)
+  so save               SAVE: ruční eco (sticky)
+  so toggle             přepne turbo ↔ save
+  so profile <p>        eco | normal | performance | auto
+  so hold <p> <id> [s]  dočasně podržet profil (volitelné TTL)
+  so release <id>       zrušit hold (nebo 'manual')
+
+AUTOMATIKA
+  so auto               stav auto-boostu (fáze, EMA zátěže, prahy)
+  so auto on | off      zapnout/vypnout auto-boost (runtime, do reloadu)
+
+DIAGNOSTIKA
+  so bench [s]          zátěžový test CPU: 1 vlákno + všechna jádra (10 s)
+  so top                top procesy (RAM/CPU/swap)
+  so log [n]            poslední akce démona (15)
+  so ram [now|on|off]   RAM optimizer: stav / uvolnit hned / zapnout / vypnout
+  so tune [apply]       baseline sysctl: stav / obnovit hned
+  so reload             znovu načíst konfiguraci démona
+  so completion         bash doplňování (eval "$(so completion)")
+  so help               tato nápověda
+
+Režimy: performance = powersave + balance_performance + min 800 MHz + GPU lock,
+boost = totéž bez GPU locku (auto-boost), save = powersave + EPP power.
+Watchery (steam, mc, dummynation) drží performance, dokud běží hra;
+`so profile auto` vrátí automatiku. Teplotní pojistka sníží výkon při přehřátí.
+Stop démona vrátí původní hodnoty (snapshot).
+EOF
+}
+
+# Pošle jednu linku příkazu přes unix socket a vypíše odpověď.
+so_send() {
+    python3 - "$SOCKET" "$*" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+try:
+    s.settimeout(3)
+    s.connect(sys.argv[1])
+    s.sendall(sys.argv[2].encode() + b"\n")
+    reply = b""
+    while not reply.endswith(b"\n"):
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        reply += chunk
+    sys.stdout.write(reply.decode(errors="replace").rstrip("\n"))
+except Exception as e:
+    sys.stderr.write("system-optimizer: socket %s: %s\n" % (sys.argv[1], e))
+    sys.exit(3)
+PY
+}
+
+# Načte status.json do shell proměnných (bezpečně, přes shlex.quote).
+load_status() {
+    python3 - "$STATUS_FILE" <<'PY'
+import json, shlex, sys, time
+q = shlex.quote
+now = int(time.time())
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    print("SO_ONLINE=0")
+    sys.exit(0)
+print("SO_ONLINE=1")
+
+def v(*ks):
+    x = d
+    for k in ks:
+        if not isinstance(x, dict):
+            return None
+        x = x.get(k)
+    return x
+
+def num(*ks):
+    x = v(*ks)
+    return x if isinstance(x, (int, float)) else 0
+
+prof = v("profile") or {}
+th = v("thermal") or {}
+bl = v("baseline") or {}
+print("S_VERSION=%s" % q(str(v("version") or "?")))
+print("S_UPTIME=%s" % q(str(v("uptime_s") or 0)))
+print("S_PROF=%s" % q(str(prof.get("effective") or "?")))
+print("S_REASON=%s" % q(str(prof.get("reason") or "")))
+print("S_MANUAL=%s" % q(str(prof.get("manual") or "")))
+print("S_CPU=%s" % q(str(num("cpu", "pct"))))
+print("S_COREPCT=%s" % q(str(num("cpu", "max_core_pct"))))
+print("S_BUSYC=%s" % q(str(int(num("cpu", "busy_cores")))))
+print("S_FREQ=%s" % q(str(num("cpu", "freq_mhz"))))
+print("S_AVGFREQ=%s" % q(str(num("cpu", "avg_mhz"))))
+print("S_PKGW=%s" % q(str(num("cpu", "pkg_w"))))
+print("S_PKGOK=%s" % q("1" if v("cpu", "pkg_known") else "0"))
+print("S_NOTURBO=%s" % q(str(v("cpu", "no_turbo") or "")))
+print("S_MAXPCT=%s" % q(str(v("cpu", "max_perf_pct") or "")))
+print("S_GOV=%s" % q(str(v("cpu", "governor") or "")))
+print("S_EPP=%s" % q(str(v("cpu", "epp") or "")))
+print("S_TEMP=%s" % q(str(num("cpu", "temp_c"))))
+print("S_TEMPOK=%s" % q("1" if v("cpu", "temp_known") else "0"))
+print("S_GPUCUR=%s" % q(str(num("gpu", "cur_mhz"))))
+print("S_MEMPC=%s" % q(str(num("mem", "used_pct"))))
+print("S_MEMTOT=%s" % q(str(num("mem", "total_mb"))))
+print("S_MEMAV=%s" % q(str(num("mem", "avail_mb"))))
+print("S_SWPC=%s" % q(str(num("swap", "used_pct"))))
+print("S_SWUSED=%s" % q(str(num("swap", "used_mb"))))
+print("S_SWTOT=%s" % q(str(num("swap", "total_mb"))))
+print("S_PSIC=%s" % q(str(num("psi", "cpu"))))
+print("S_PSIM=%s" % q(str(num("psi", "mem"))))
+print("S_PSII=%s" % q(str(num("psi", "io"))))
+print("S_RDK=%s" % q(str(num("io", "disk_rd_kbs"))))
+print("S_WRK=%s" % q(str(num("io", "disk_wr_kbs"))))
+print("S_RXK=%s" % q(str(num("io", "net_rx_kbs"))))
+print("S_TXK=%s" % q(str(num("io", "net_tx_kbs"))))
+ld = v("load") or [0, 0, 0]
+print("S_LOAD=%s" % q(" ".join(str(x) for x in ld)))
+print("S_THGUARD=%s" % q("1" if th.get("guard") else "0"))
+print("S_THSRC=%s" % q("zdroj %s, throttle událostí %s" % (th.get("source"), th.get("throttle_events"))))
+print("S_THLIM=%s" % q(str(th.get("limit_c") or 0)))
+au = v("auto") or {}
+print("S_AUTOEN=%s" % q("1" if au.get("enabled") else "0"))
+print("S_AUTOACT=%s" % q("1" if au.get("active") else "0"))
+print("S_AUTOSTATE=%s" % q(str(au.get("state") or "idle")))
+print("S_AUTOPROG=%s" % q(str(int(au.get("progress") or 0))))
+print("S_AUTOEMA=%s" % q(str(au.get("ema_cpu") or 0)))
+print("S_AUTOCOREMA=%s" % q(str(au.get("ema_thread") or 0)))
+print("S_AUTOBASE=%s/%s" % (q(str(au.get("base_cpu") or 0)), q(str(au.get("base_core") or 0))))
+print("S_AUTOTARGET=%s" % q(str(au.get("target") or "")))
+print("S_AUTOMINHOLD=%s" % q(str(int(au.get("min_hold_s") or 0))))
+print("S_AUTOCOOL=%s" % q(str(int(au.get("cooldown_s") or 0))))
+print("S_AUTOAGE=%s" % q(str(int(now - au["since"]) if au.get("since") else 0)))
+print("S_AUTOPROF=%s" % q(str(au.get("profile") or "")))
+print("S_AUTOENT=%s" % q(str(int(num("auto", "enter_pct")))))
+print("S_AUTOCORE=%s" % q(str(int(num("auto", "enter_core_pct")))))
+print("S_AUTOENT_S=%s" % q(str(int(num("auto", "enter_s")))))
+print("S_AUTOEXIT=%s" % q(str(int(num("auto", "exit_pct")))))
+print("S_AUTOEXITCORE=%s" % q(str(int(num("auto", "exit_core_pct")))))
+print("S_AUTOEXIT_S=%s" % q(str(int(num("auto", "exit_s")))))
+print("S_BEN=%s" % q("1" if bl.get("enabled") else "0"))
+print("S_BAAP=%s" % q(str(bl.get("applied") or 0)))
+print("S_BDRIFT=%s" % q(", ".join(bl.get("drift") or [])))
+hs = v("holds") or []
+print("S_HOLDS=%s" % q("\n".join("%s %s (%s)" % (h.get("id"), h.get("profile"), h.get("kind")) for h in hs)))
+print("S_TOPMEM=%s" % q("\n".join("%s %d MB" % (n, kb // 1024) for n, kb in (v("top_mem") or []))))
+print("S_TOPCPU=%s" % q("\n".join("%s %.1f%%" % (n, p) for n, p in (v("top_cpu") or []))))
+print("S_TOPSWAP=%s" % q("\n".join("%s %d MB" % (n, kb // 1024) for n, kb in (v("top_swap") or []))))
+print("S_ACTIONS=%s" % q("\n".join("%d\t%s" % (a.get("ts", 0), a.get("msg", "")) for a in (v("actions") or []))))
+rm = v("ram") or {}
+print("S_RAM_EN=%s" % q("1" if rm.get("enabled") else "0"))
+print("S_RAM_PAUSED=%s" % q("1" if rm.get("paused") else "0"))
+print("S_RAM_AVAIL=%s" % q(str(rm.get("avail_mb") or 0)))
+print("S_RAM_PCT=%s" % q(str(rm.get("avail_pct") or 0)))
+print("S_RAM_RECLAIM=%s" % q(str(rm.get("reclaimable_mb") or 0)))
+print("S_RAM_RUNS=%s" % q(str(rm.get("runs") or 0)))
+print("S_RAM_FREED=%s" % q(str(rm.get("last_freed_mb") or 0)))
+print("S_RAM_REASON=%s" % q(str(rm.get("last_reason") or "")))
+print("S_RAM_MINPCT=%s" % q(str(rm.get("min_avail_pct") or 0)))
+print("S_RAM_PSILIM=%s" % q(str(rm.get("psi_limit") or 0)))
+PY
+}
+
+bar() {
+    local p="${1:-0}" w="${2:-18}" f i out=""
+    f=$(awk -v p="$p" -v w="$w" 'BEGIN { x = p * w / 100 + 0.001; if (x < 0) x = 0; if (x > w) x = w; printf "%d", x }')
+    for ((i = 0; i < f; i++)); do out+="█"; done
+    for ((i = f; i < w; i++)); do out+="░"; done
+    printf '%s' "$out"
+}
+
+pctcolor() {
+    local n
+    n=$(awk -v x="${1:-0}" 'BEGIN { printf "%d", x }')
+    if [ "$n" -ge 85 ]; then printf '%s' "$RED"
+    elif [ "$n" -ge 60 ]; then printf '%s' "$YEL"
+    else printf '%s' "$GRN"; fi
+}
+
+# Obtáhne vstup jedním rámečkem (python kvůli správné šířce s UTF-8 a ANSI).
+box() {
+    python3 -c '
+import os, re, sys
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+title = os.environ.get("SO_BOX_TITLE") or "SYSTEM-OPTIMIZER"
+lines = [l.rstrip("\n") for l in sys.stdin]
+while lines and lines[-1].strip() == "":
+    lines.pop()
+if not lines:
+    lines = ["(žádná data)"]
+w = max(len(ANSI.sub("", l)) for l in lines)
+w = max(w, len(title) + 2)
+d = "\u2500" * max(1, w - len(title) - 1)
+print("\u250c\u2500 %s %s\u2510" % (title, d))
+for l in lines:
+    pad = w - len(ANSI.sub("", l))
+    print("\u2502 %s%s \u2502" % (l, " " * max(0, pad)))
+print("\u2514%s\u2518" % ("\u2500" * (w + 2)))
+'
+}
+
+need_status() {
+    if [ ! -e "$STATUS_FILE" ]; then
+        echo "system-optimizer: démon neběží (systemctl status system-optimizer)" >&2
+        exit 1
+    fi
+}
+
+# Nacte status a ukonci se, kdyz demon nebezi.
+load_online() {
+    eval "$(load_status)"
+    if [ "${SO_ONLINE:-0}" != "1" ]; then
+        echo "system-optimizer: démon neběží" >&2
+        exit 1
+    fi
+}
+
+fmt_actions() {
+    local n="${1:-15}"
+    [ -n "$S_ACTIONS" ] || { echo "(žádné akce)"; return; }
+    printf '%s\n' "$S_ACTIONS" | tail -n "$n" | while IFS=$'\t' read -r ts msg; do
+        printf '%s  %s\n' "$(date -d "@$ts" +%H:%M:%S 2>/dev/null || printf '%s' "$ts")" "$msg"
+    done
+}
+
+mode_color() {
+    case "$1" in
+        performance) printf '%s' "$RED" ;;
+        boost) printf '%s' "$YEL" ;;
+        eco) printf '%s' "$CYN" ;;
+        *) printf '%s' "$GRN" ;;
+    esac
+}
+
+tempcolor() {
+    local n
+    n=$(awk -v x="${1:-0}" 'BEGIN { printf "%d", x }')
+    if [ "$S_TEMPOK" != "1" ]; then printf '%s' "$D"
+    elif [ "$n" -ge 80 ]; then printf '%s' "$RED"
+    elif [ "$n" -ge 65 ]; then printf '%s' "$YEL"
+    else printf '%s' "$GRN"; fi
+}
+
+# Jednořádkový stav auto-boostu (fáze + progres + EMA zátěže).
+auto_line() {
+    if [ "$S_AUTOEN" != "1" ]; then
+        printf '%svypnuto%s · zapnout: so auto on' "$D" "$R"
+        return
+    fi
+    local prog="$S_AUTOPROG" pbar=""
+    case "$S_AUTOSTATE" in
+        active)
+            local tgt=""
+            [ -n "$S_AUTOTARGET" ] && tgt=" ($S_AUTOTARGET)"
+            printf '%s● AKTIVNÍ%s %s · %ss%s · útlum %s%% %s' \
+                "$GRN" "$R" "$S_AUTOPROF" "$S_AUTOAGE" "$tgt" "$prog" "$(bar "$prog" 8)"
+            ;;
+        arming)
+            pbar=$(bar "$prog" 8)
+            printf '%s◐ NABÍHÁ%s %s%% %s%s%s · EMA %s/%s' \
+                "$YEL" "$R" "$prog" "$YEL" "$pbar" "$R" "$S_AUTOEMA" "$S_AUTOCOREMA"
+            ;;
+        cooling)
+            pbar=$(bar "$prog" 8)
+            printf '%s◑ ÚTLUM%s %s%% %s%s%s · EMA %s/%s' \
+                "$YEL" "$R" "$prog" "$YEL" "$pbar" "$R" "$S_AUTOEMA" "$S_AUTOCOREMA"
+            ;;
+        cooldown) printf '%s○ COOLDOWN%s (proti cvrkání, %ss) · EMA %s/%s' \
+                "$D" "$R" "$S_AUTOCOOL" "$S_AUTOEMA" "$S_AUTOCOREMA" ;;
+        thermal) printf '%s! POZASTAVENO%s teplotní pojistkou' "$RED" "$R" ;;
+        manual) printf '%s‖ POZASTAVENO%s ručním profilem (so profile auto)' "$D" "$R" ;;
+        off) printf 'vypnuto · zapnout: so auto on' ;;
+        *) printf '%s○ klid%s · EMA %s/%s · naběhne při ≥%s%% / vlákno ≥%s%%' \
+                "$D" "$R" "$S_AUTOEMA" "$S_AUTOCOREMA" "$S_AUTOENT" "$S_AUTOCORE" ;;
+    esac
+}
+
+render() {
+    eval "$(load_status)"
+    if [ "${SO_ONLINE:-0}" != "1" ]; then
+        echo "system-optimizer: démon neběží (systemctl status system-optimizer)"
+        return 1
+    fi
+    local h="$((S_UPTIME / 3600))" m="$(((S_UPTIME % 3600) / 60))"
+    local temp="--"
+    [ "$S_TEMPOK" = "1" ] && temp="$(printf '%.0f' "$S_TEMP") C"
+    local freq avgf maxf
+    avgf=$(awk -v f="$S_AVGFREQ" 'BEGIN { printf "%.2f", f / 1000 }')
+    maxf=$(awk -v f="$S_FREQ" 'BEGIN { printf "%.2f", f / 1000 }')
+    [ "$avgf" = "0.00" ] && avgf="$maxf"
+    local mode="$S_PROF" color
+    case "$S_PROF" in
+        performance) mode="TURBO" ;;
+        boost) mode="BOOST" ;;
+        eco) mode="SAVE" ;;
+        normal) mode="NORMAL" ;;
+    esac
+    color=$(mode_color "$S_PROF")
+    local pkg="" pkgv=""
+    if [ "$S_PKGOK" = "1" ]; then
+        pkgv=$(awk -v w="$S_PKGW" 'BEGIN{printf "%.1f", w}')
+        pkg=" · ${pkgv} W"
+    fi
+    local used=$((S_MEMTOT - S_MEMAV))
+    local tb="turbo on"
+    [ "$S_NOTURBO" = "1" ] && tb="turbo OFF"
+    SO_BOX_TITLE="SYSTEM-OPTIMIZER v$S_VERSION"
+    export SO_BOX_TITLE
+    {
+        printf 'režim  %s● %s%s   %s(%s)%s\n' "$color" "$mode" "$R" "$D" "$S_REASON" "$R"
+        printf 'běží   %sh %02dm · load %s · GPU %s MHz · EPP %s\n' \
+            "$h" "$m" "$S_LOAD" "$S_GPUCUR" "$S_EPP"
+        printf '\n'
+        printf 'CPU   %s%s%s %3s%%  %s/%s GHz  %s%s%s%s  gov:%s\n' \
+            "$(pctcolor "$S_CPU")" "$(bar "$S_CPU")" "$R" "$S_CPU" \
+            "$avgf" "$maxf" "$(tempcolor "$S_TEMP")" "$temp" "$R" "$pkg" "$S_GOV"
+        printf '      jádro %s%% · %s/%s zatíženo · %s · max %s%%\n' \
+            "$S_COREPCT" "$S_BUSYC" "$(nproc)" "$tb" "${S_MAXPCT:-?}"
+        printf 'MEM   %s%s%s %3s%%  %s/%s MB · volných %s MB\n' \
+            "$(pctcolor "$S_MEMPC")" "$(bar "$S_MEMPC")" "$R" "$S_MEMPC" \
+            "$used" "$S_MEMTOT" "$S_MEMAV"
+        printf 'SWAP  %s%s%s %3s%%  %s/%s MB\n' \
+            "$(pctcolor "$S_SWPC")" "$(bar "$S_SWPC")" "$R" "$S_SWPC" "$S_SWUSED" "$S_SWTOT"
+        if [ "$S_RAM_EN" = "1" ]; then
+            local ramnote=""
+            if [ "$S_RAM_PAUSED" = "1" ]; then
+                ramnote=" · pauza (TURBO)"
+            elif [ "$S_RAM_RUNS" != "0" ]; then
+                ramnote=" · zásahů $S_RAM_RUNS, naposledy ${S_RAM_FREED} MB"
+            fi
+            printf 'RAM   volných %s MB (%s%%) · uvolnitelných %s MB%s\n' \
+                "$S_RAM_AVAIL" "$S_RAM_PCT" "$S_RAM_RECLAIM" "$ramnote"
+        fi
+        printf 'AUTO  %s\n' "$(auto_line)"
+        printf '      prahy ≥%s%% / vlákno ≥%s%% po %ss → boost · útlum ≤%s%% / ≤%s%% po %ss · min %ss · cooldown %ss\n' \
+            "$S_AUTOENT" "$S_AUTOCORE" "$S_AUTOENT_S" "$S_AUTOEXIT" "$S_AUTOEXITCORE" \
+            "$S_AUTOEXIT_S" "$S_AUTOMINHOLD" "$S_AUTOCOOL"
+        printf 'I/O   disk %s/%s KB/s · net %s/%s KB/s · PSI cpu/mem/io %s/%s/%s\n' \
+            "$S_RDK" "$S_WRK" "$S_RXK" "$S_TXK" "$S_PSIC" "$S_PSIM" "$S_PSII"
+        if [ "$S_THGUARD" = "1" ]; then
+            printf '%s!! tepelná pojistka aktivní (%s) — strop max_perf_pct%s\n' \
+                "$RED" "$S_THSRC" "$R"
+        fi
+        if [ "$S_BEN" = "1" ]; then
+            if [ -z "$S_BDRIFT" ]; then
+                printf 'baseline sysctl: %sOK%s (%s hodnot)\n' "$GRN" "$R" "$S_BAAP"
+            else
+                printf '%sbaseline drift: %s%s\n' "$YEL" "$S_BDRIFT" "$R"
+            fi
+        else
+            printf 'baseline sysctl: vypnuta v configu\n'
+        fi
+        if [ -n "$S_HOLDS" ]; then
+            printf '\ndrženo:\n'
+            printf '%s\n' "$S_HOLDS" | sed 's/^/   /'
+        fi
+        if [ -n "$S_TOPCPU" ]; then
+            printf '\nTOP CPU  %s\n' "$(printf '%s' "$S_TOPCPU" | head -3 | paste -sd ',' - | sed 's/,/ · /g')"
+        fi
+        if [ -n "$S_TOPMEM" ]; then
+            printf 'TOP RAM  %s\n' "$(printf '%s' "$S_TOPMEM" | head -3 | paste -sd ',' - | sed 's/,/ · /g')"
+        fi
+        if [ -n "$S_TOPSWAP" ]; then
+            printf 'TOP SWAP %s\n' "$(printf '%s' "$S_TOPSWAP" | head -2 | paste -sd ',' - | sed 's/,/ · /g')"
+        fi
+        if [ -n "$S_ACTIONS" ]; then
+            printf '\nposlední akce:\n'
+            printf '%s\n' "$S_ACTIONS" | tail -n 4 | while IFS=$'\t' read -r ts msg; do
+                printf '  %s%s%s  %s\n' "$D" \
+                    "$(date -d "@$ts" +%H:%M:%S 2>/dev/null || printf '%s' "$ts")" "$R" "$msg"
+            done
+        fi
+    } | box
+}
+
+# Interaktivní menu: přehled se obnovuje každou 1 s, přepínání klávesami.
+menu() {
+    need_status
+    if [ ! -t 0 ] || [ ! -t 1 ]; then
+        render
+        return
+    fi
+    trap 'printf "\033[?25h"; exit 0' INT TERM
+    printf '\033[?25l' # skryj kurzor
+    local key=""
+    while :; do
+        printf '\033[H\033[2J'
+        render
+        eval "$(load_status)"
+        printf '\n'
+        local autokey="zapnout"
+        [ "$S_AUTOEN" = "1" ] && autokey="vypnout"
+        printf '  %s[t]%s TURBO  %s[s]%s SAVE  %s[n]%s NORMAL  %s[a]%s auto profil  %s[x]%s auto %s\n' \
+            "$B" "$R" "$B" "$R" "$B" "$R" "$B" "$R" "$B" "$R" "$autokey"
+        printf '  %s[b]%s bench 5s  %s[m]%s RAM now  %s[r]%s reload  %s[l]%s log  %s[q]%s konec\n' \
+            "$B" "$R" "$B" "$R" "$B" "$R" "$B" "$R" "$B" "$R"
+        printf '  %s(obnova každou 1 s · klávesa přepne okamžitě)%s\n' "$D" "$R"
+        key=""
+        read -t 1 -n 1 -s key
+        case "$key" in
+            t | T) so_send profile performance >/dev/null 2>&1 ;;
+            s | S) so_send profile eco >/dev/null 2>&1 ;;
+            n | N) so_send profile normal >/dev/null 2>&1 ;;
+            a | A) so_send profile auto >/dev/null 2>&1 ;;
+            x | X)
+                if [ "$S_AUTOEN" = "1" ]; then
+                    so_send auto-off >/dev/null 2>&1
+                else
+                    so_send auto-on >/dev/null 2>&1
+                fi
+                ;;
+            b | B)
+                printf '\033[H\033[2J'
+                show_bench 5
+                printf '\n%s[stiskni klávesu]%s' "$D" "$R"
+                read -n 1 -s
+                ;;
+            m | M) so_send ram-now >/dev/null 2>&1 ;;
+            r | R) so_send reload >/dev/null 2>&1 ;;
+            l | L)
+                printf '\033[H\033[2J'
+                show_log 20
+                printf '\n%s[stiskni klávesu]%s' "$D" "$R"
+                read -n 1 -s
+                ;;
+            q | Q) break ;;
+        esac
+    done
+    printf '\033[?25h' # obnov kurzor
+    printf '\033[H\033[2J'
+}
+
+show_log() {
+    load_online
+    fmt_actions "${1:-15}"
+}
+
+show_top() {
+    load_online
+    printf 'profil: %s   (%s)\n' "$S_PROF" "$S_REASON"
+    [ -n "$S_HOLDS" ] && { printf 'drženo:\n%s\n' "$S_HOLDS"; }
+    printf '\nTOP RAM:\n'
+    [ -n "$S_TOPMEM" ] && printf '%s\n' "$S_TOPMEM" || echo "(nic)"
+    printf '\nTOP CPU:\n'
+    [ -n "$S_TOPCPU" ] && printf '%s\n' "$S_TOPCPU" || echo "(nic)"
+    printf '\nTOP SWAP:\n'
+    [ -n "$S_TOPSWAP" ] && printf '%s\n' "$S_TOPSWAP" || echo "(nic)"
+}
+
+show_ram() {
+    load_online
+    if [ "$S_RAM_EN" != "1" ]; then
+        echo "RAM optimizer: vypnut  (zapnout: so ram on)"
+        return
+    fi
+    printf 'RAM optimizer: ZAPNUTÝ\n'
+    printf '  volná paměť     : %s MB (%s%%)\n' "$S_RAM_AVAIL" "$S_RAM_PCT"
+    printf '  uvolnitelné     : %s MB (cache+buffers)\n' "$S_RAM_RECLAIM"
+    printf '  spouští se při   : < %s%% volné paměti nebo PSI tlak ≥ %s\n' "$S_RAM_MINPCT" "$S_RAM_PSILIM"
+    if [ "$S_RAM_PAUSED" = "1" ]; then
+        echo "  stav            : POZASTAVENO (běží TURBO/hra — nešahat)"
+    fi
+    printf '  zásahů celkem   : %s\n' "$S_RAM_RUNS"
+    if [ -n "$S_RAM_REASON" ]; then
+        printf '  naposledy       : %s (uvolněno %s MB)\n' "$S_RAM_REASON" "$S_RAM_FREED"
+    fi
+    echo
+    echo "Ruční uvolnění:  so ram now        vypnout/zapnout:  so ram off|on"
+}
+
+show_auto() {
+    load_online
+    if [ "$S_AUTOEN" != "1" ]; then
+        echo "AUTO boost: vypnutý  (zapnout: so auto on)"
+        return
+    fi
+    local state="$S_AUTOSTATE"
+    case "$state" in
+        active) state="AKTIVNÍ — drží $S_AUTOPROF (${S_AUTOAGE}s)" ;;
+        arming) state="NABÍHÁ — ${S_AUTOPROG}% cesty k boostu" ;;
+        cooling) state="ÚTLUM — ${S_AUTOPROG}% cesty k uvolnění" ;;
+        cooldown) state="COOLDOWN — po uvolnění, čeká ${S_AUTOCOOL}s" ;;
+        thermal) state="POZASTAVENO — teplotní pojistka" ;;
+        manual) state="POZASTAVENO — ruční profil (so profile auto)" ;;
+        off) state="vypnuto" ;;
+        *) state="klid — čeká na zátěž" ;;
+    esac
+    printf 'AUTO boost: %sZAPNUTÝ%s  (profil %s)\n' "$GRN" "$R" "$S_AUTOPROF"
+    printf '  stav        : %s\n' "$state"
+    printf '  zapne při   : EMA průměru ≥ %s%% nebo EMA vlákna ≥ %s%% (jedno jádro) po %ss\n' \
+        "$S_AUTOENT" "$S_AUTOCORE" "$S_AUTOENT_S"
+    printf '  vypne při   : EMA průměru ≤ %s%% a jádra ≤ %s%% po %ss, ale až po %ss držení\n' \
+        "$S_AUTOEXIT" "$S_AUTOEXITCORE" "$S_AUTOEXIT_S" "$S_AUTOMINHOLD"
+    printf '  po uvolnění : cooldown %ss (žádné cvrkání profilu)\n' "$S_AUTOCOOL"
+    printf '  teď         : EMA CPU %s%% · EMA vlákno %s%% (jedno jádro)\n' "$S_AUTOEMA" "$S_AUTOCOREMA"
+    printf '  klidová hl. : %s%% (učí se z nečinnosti; útlum se měří proti ní)\n' "$S_AUTOBASE"
+    printf '  okamžitě    : CPU %s%% · max. jádro %s%% · %s/%s zatížených jader\n' \
+        "$S_CPU" "$S_COREPCT" "$S_BUSYC" "$(nproc)"
+}
+
+show_why() {
+    load_online
+    printf 'efektivní profil : %s (%s)\n' "$S_PROF" "$S_REASON"
+    printf 'ruční (sticky)   : %s\n' "${S_MANUAL:-ne}"
+    printf 'teplota          : %s' "$( [ "$S_TEMPOK" = "1" ] && printf '%.0f C' "$S_TEMP" || echo '?' )"
+    printf ' (limit %s C, pojistka %s)\n' "$S_THLIM" "$( [ "$S_THGUARD" = "1" ] && echo AKTIVNÍ || echo OK )"
+    printf 'auto-boost       : %s' "$(auto_line)"
+    printf '\n'
+    if [ -n "$S_HOLDS" ]; then
+        printf '\naktivní holdy (priorita: performance = boost > normal > eco):\n'
+        printf '%s\n' "$S_HOLDS" | sed 's/^/  /'
+    else
+        printf '\naktivní holdy   : žádné\n'
+    fi
+}
+
+show_json() {
+    need_status
+    python3 -m json.tool "$STATUS_FILE"
+}
+
+show_completion() {
+    cat <<'EOS'
+_so_complete() {
+    local cur prev cmds
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    cmds="status watch why json version menu turbo save toggle profile auto bench hold release top ram log tune reload completion help"
+    case "$prev" in
+        profile|hold) COMPREPLY=( $(compgen -W "eco normal performance boost" -- "$cur") ) ;;
+        release) COMPREPLY=( $(compgen -W "manual auto steam mc dummynation" -- "$cur") ) ;;
+        auto) COMPREPLY=( $(compgen -W "on off status" -- "$cur") ) ;;
+        ram) COMPREPLY=( $(compgen -W "now on off status" -- "$cur") ) ;;
+        tune) COMPREPLY=( $(compgen -W "apply status" -- "$cur") ) ;;
+        *) COMPREPLY=( $(compgen -W "$cmds" -- "$cur") ) ;;
+    esac
+}
+complete -F _so_complete so system-optimizer
+EOS
+}
+
+show_bench() {
+    local secs="${1:-10}" w out line
+    command -v stress-ng >/dev/null 2>&1 || {
+        echo "chybí stress-ng: sudo apt install stress-ng" >&2
+        return 1
+    }
+    load_online
+    printf 'zátěžový test CPU · profil %s (%s) · %ss na běh\n' "$S_PROF" "$S_REASON" "$secs"
+    for w in 1 "$(nproc)"; do
+        out=$(stress-ng --cpu "$w" --cpu-method matrixprod --timeout "${secs}s" --metrics-brief 2>&1)
+        line=$(awk '$4 == "cpu" && $5 ~ /^[0-9]+$/ { print $5, $9 }' <<<"$out" | tail -1)
+        printf '  %2sT  %s bogo ops · %s ops/s\n' "$w" \
+            "$(awk '{print $1}' <<<"$line")" "$(awk '{printf "%.0f", $2}' <<<"$line")"
+    done
+    printf '\nporovnat profily: so profile normal && so bench %s   (pak eco/performance)\n' "$secs"
+}
+
+show_tune() {
+    load_online
+    if [ "$S_BEN" != "1" ]; then
+        echo "baseline: vypnuta v /etc/system-optimizer/config.conf"
+        return
+    fi
+    printf 'baseline sysctl: %s hodnot aktivních\n' "$S_BAAP"
+    if [ -z "$S_BDRIFT" ]; then
+        echo "drift: žádný"
+    else
+        printf 'drift: %s\n' "$S_BDRIFT"
+        echo "obnoví se automaticky (do baseline_reapply_s), nebo hned: so tune apply"
+    fi
+}
+
+case "${1:-status}" in
+    status | "") if [ $# -eq 0 ] && [ -t 1 ] && [ -t 0 ]; then menu; else need_status; render; fi ;;
+    menu | ui) menu ;;
+    watch)
+        need_status
+        trap 'exit 0' INT TERM
+        while :; do
+            [ -t 1 ] && printf '\033[H\033[2J'
+            render || break
+            [ -t 1 ] || break
+            sleep "${SO_WATCH_INTERVAL:-1}"
+        done
+        ;;
+    turbo | t | perf)
+        so_send profile performance || exit 1
+        echo
+        ;;
+    save | s | eco)
+        so_send profile eco || exit 1
+        echo
+        ;;
+    toggle)
+        load_online
+        case "$S_PROF" in
+            performance) so_send profile eco || exit 1; echo ;;
+            *) so_send profile performance || exit 1; echo ;;
+        esac
+        ;;
+    profile)
+        [ $# -ge 2 ] || { echo "použití: so profile eco|normal|performance|auto" >&2; exit 2; }
+        so_send profile "$2" || exit 1
+        echo
+        ;;
+    hold)
+        [ $# -ge 3 ] || { echo "použití: so hold <profil> <id> [ttl_s]" >&2; exit 2; }
+        so_send hold "$2" "$3" "${4:-}" || exit 1
+        echo
+        ;;
+    release)
+        [ $# -ge 2 ] || { echo "použití: so release <id|manual>" >&2; exit 2; }
+        so_send release "$2" || exit 1
+        echo
+        ;;
+    auto)
+        case "${2:-status}" in
+            on) so_send auto-on || exit 1; echo ;;
+            off) so_send auto-off || exit 1; echo ;;
+            *) show_auto ;;
+        esac
+        ;;
+    bench) show_bench "${2:-10}" ;;
+    reload)
+        so_send reload || exit 1
+        echo
+        ;;
+    tune)
+        if [ "${2:-}" = "apply" ]; then
+            so_send tune-apply || exit 1
+            echo
+        else
+            show_tune
+        fi
+        ;;
+    ram)
+        case "${2:-status}" in
+            now | free | clean) so_send ram-now || exit 1; echo ;;
+            on) so_send ram-on || exit 1; echo ;;
+            off) so_send ram-off || exit 1; echo ;;
+            *) show_ram ;;
+        esac
+        ;;
+    why) show_why ;;
+    json | raw) show_json ;;
+    version | -V | --version)
+        printf 'CLI 4.2\n'
+        system-optimizerd --version 2>/dev/null || echo "démon: nenainstalován"
+        ;;
+    completion) show_completion ;;
+    log) show_log "${2:-15}" ;;
+    top) show_top ;;
+    help | -h | --help) usage ;;
+    *)
+        usage
+        exit 2
+        ;;
+esac
