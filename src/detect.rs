@@ -341,6 +341,59 @@ pub fn detect() -> HardwareProfile {
         Capability::no("battery", "no battery: desktop profile")
     });
 
+    capabilities.push(if exists("/proc/pressure/memory") {
+        Capability::yes("psi", "memory pressure information available")
+    } else {
+        Capability::no(
+            "psi",
+            "no /proc/pressure: RAM relief falls back to free RAM only",
+        )
+    });
+
+    capabilities.push(if exists("/sys/fs/cgroup/cgroup.controllers") {
+        Capability::yes("cgroups-v2", "unified hierarchy present")
+    } else {
+        Capability::no(
+            "cgroups-v2",
+            "no unified cgroup hierarchy: limits are not applied",
+        )
+    });
+
+    let io_sched = read("/sys/block/sda/queue/scheduler")
+        .or_else(|| read("/sys/block/nvme0n1/queue/scheduler"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    capabilities.push(match io_sched {
+        Some(_) => Capability::yes("io-scheduler", "block scheduler is readable"),
+        None => Capability::no("io-scheduler", "no block device exposes a scheduler"),
+    });
+
+    let gpu = ["/sys/class/drm/card0/device/vendor"]
+        .iter()
+        .find_map(|p| read(p))
+        .map(|v| v.trim().to_string());
+    capabilities.push(match gpu {
+        Some(v) => Capability::yes("gpu", format!("drm card0 vendor {v}")),
+        None => Capability::no("gpu", "no drm card: GPU power hints are skipped"),
+    });
+
+    let rapl = exists("/sys/class/powercap/intel-rapl:0");
+    capabilities.push(if rapl {
+        Capability::yes("rapl", "package power limits can be read")
+    } else {
+        Capability::no("rapl", "no RAPL: power limits are not touched")
+    });
+
+    let ac = exists("/sys/class/power_supply/AC")
+        || exists("/sys/class/power_supply/ACAD")
+        || exists("/sys/class/power_supply/ADP1");
+    if battery && !ac {
+        capabilities.push(Capability::no(
+            "ac",
+            "battery present but no AC adapter node: battery rules stay off",
+        ));
+    }
+
     capabilities.push(Capability::no(
         "windows-power",
         "not on Windows: power schemes are not applicable",
@@ -393,6 +446,26 @@ mod tests {
         for cap in detect().capabilities {
             assert!(!cap.why.trim().is_empty(), "{} has no reason", cap.name);
         }
+    }
+
+    #[test]
+    fn a_desktop_without_a_battery_is_normal_not_an_error() {
+        let p = detect();
+        let battery = p.capabilities.iter().find(|c| c.name == "battery").unwrap();
+        // whatever this machine is, the answer is explicit and reasoned
+        assert!(!battery.why.trim().is_empty());
+        if !battery.available {
+            assert!(battery.why.contains("no battery"));
+        }
+    }
+
+    #[test]
+    fn a_stripped_down_machine_still_gets_a_profile() {
+        // A VM or a container: nothing but the CPU and RAM.
+        let mut p = detect();
+        p.capabilities.clear();
+        assert_eq!(p.recommended_profile(), "normal");
+        assert!(p.to_json().contains("\"capabilities\":[]"));
     }
 
     #[test]

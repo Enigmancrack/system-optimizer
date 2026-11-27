@@ -4,6 +4,29 @@ Honest matrix. "unsupported" is a valid answer and always comes with a reason
 in `detect` output — a silently disabled feature is how a tuning tool becomes a
 placebo.
 
+## What a machine may not have
+
+Nothing below is assumed. Each row is a probe; a missing item disables exactly
+that feature and prints the reason. A desktop without a battery, a VM without
+thermal zones and a container without cgroups are all normal.
+
+| optional | desktop without it | effect |
+|---|---|---|
+| battery / AC | common | battery-only rules off; nothing else changes |
+| thermal sensors | VMs, some boards | temperature guard off |
+| cpufreq / governor | VMs, containers | profiles that need a governor disabled |
+| EPP | older CPUs | power hint skipped |
+| boost control (`no_turbo`) | AMD, older kernels | boost untouched |
+| PSI (`/proc/pressure`) | older kernels | RAM relief uses free RAM only |
+| cgroups v2 | old distros | limits not applied |
+| GPU (drm card) | headless servers | GPU power hints skipped |
+| RAPL | many AMD/ARM boxes | power limits untouched |
+| block scheduler | nvme without sched | IO scheduler untouched |
+| systemd | containers | run under your init |
+
+`detect --json` reports all of them, so a bug report can say exactly which
+machine produced which behaviour.
+
 ## Linux — supported
 
 | capability | probe | behaviour when missing |
