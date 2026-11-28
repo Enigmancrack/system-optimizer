@@ -4,12 +4,8 @@ on:
     branches: [master, main]
   pull_request:
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  linux:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -18,12 +14,15 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets
       - run: cargo test --workspace
-      - name: hardware probe (linux)
-        if: runner.os == 'Linux'
+      - name: hardware probe
         run: cargo run --release -- detect --json
-      - name: packaging scripts (linux)
-        if: runner.os == 'Linux'
+      - name: packaging scripts
         run: bash -n install.sh && bash -n packaging/deb/build-deb.sh
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
       - name: powershell syntax
         shell: pwsh
         run: |
@@ -31,8 +30,7 @@ jobs:
             [void][scriptblock]::Create((Get-Content -Raw $f))
             Write-Host "$f parses"
           }
-      - name: agent smoke (windows)
-        if: runner.os == 'Windows'
+      - name: agent smoke
         shell: pwsh
         run: |
           cd windows
