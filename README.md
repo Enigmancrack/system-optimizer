@@ -105,7 +105,7 @@ file that does not exist. See `docs/COMPATIBILITY.md`.
 ## Verification
 
 ```
-cargo test           8 passed
+cargo test           14 passed
 cargo build --release   ok
 system-optimizerd detect --json   valid JSON on this machine
 ```
