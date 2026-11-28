@@ -1,6 +1,6 @@
 [Unit]
 Description=System-Optimizer v4 - 24/7 vykonovy manazer (profily, watchdog, monitoring)
-Documentation=file:///home/enigma/projekty/system-optimizer/README.md
+Documentation=https://github.com/Enigmancrack/system-optimizer
 After=multi-user.target
 
 [Service]
