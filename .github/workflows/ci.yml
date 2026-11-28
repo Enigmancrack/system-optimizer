@@ -1,9 +1,8 @@
 name: CI
 on:
   push:
-    branches: [master]
+    branches: [master, main]
   pull_request:
-
 jobs:
   test:
     strategy:
@@ -22,6 +21,9 @@ jobs:
       - name: hardware probe (linux)
         if: runner.os == 'Linux'
         run: cargo run --release -- detect --json
+      - name: packaging scripts (linux)
+        if: runner.os == 'Linux'
+        run: bash -n install.sh && bash -n packaging/deb/build-deb.sh
       - name: powershell syntax
         shell: pwsh
         run: |

@@ -55,6 +55,18 @@ disk, and whether `gamemoderun`/`thermald` are installed. Every fact is also in
 | snapshot/restore | every written value is remembered and restored on stop | — |
 | hardware profile | `detect --json` for scripts, `detect` for humans | — |
 
+## Install
+
+| Way | Command |
+|---|---|
+| Debian / Ubuntu | `packaging/deb/build-deb.sh && sudo apt install ./build/system-optimizer_*.deb` |
+| Arch | `cd packaging/aur && makepkg -si` |
+| From source | `cargo build --release && sudo ./install.sh` |
+
+`install.sh` builds the daemon, installs the CLI (`so`), the config and the
+systemd unit, then enables the service. The daemon must run as root because it
+writes to sysfs.
+
 ## Quick start (Linux)
 
 ```bash

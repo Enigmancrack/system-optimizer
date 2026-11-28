@@ -1,0 +1,26 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          tar -czf "system-optimizer-${GITHUB_REF_NAME}-x86_64-linux.tar.gz" \
+            -C target/release system-optimizerd \
+            -C "$GITHUB_WORKSPACE" bin/system-optimizer config/config.conf \
+            systemd/system-optimizer.service install.sh LICENSE README.md
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: system-optimizer-*.tar.gz
+          generate_release_notes: true

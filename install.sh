@@ -5,11 +5,12 @@ set -euo pipefail
 [ "$(id -u)" = "0" ] || { echo "Spusť jako root: sudo bash install.sh" >&2; exit 1; }
 
 D="$(cd "$(dirname "$0")" && pwd)"
-command -v rustc >/dev/null || { echo "Chybí rustc (build démona)" >&2; exit 1; }
+command -v cargo >/dev/null || { echo "Chybí cargo (build démona)" >&2; exit 1; }
 
 echo "== build =="
 mkdir -p "$D/build"
-rustc --edition 2021 -O -C strip=symbols -o "$D/build/system-optimizerd" "$D/src/main.rs"
+( cd "$D" && cargo build --release --quiet )
+install -m 0755 "$D/target/release/system-optimizerd" "$D/build/system-optimizerd"
 
 echo "== instalace souborů =="
 install -m 0755 "$D/build/system-optimizerd" /usr/local/bin/system-optimizerd
@@ -21,7 +22,7 @@ if [ -f /etc/system-optimizer/config.conf ]; then
     echo "config ponechán: /etc/system-optimizer/config.conf"
 else
     install -m 0644 "$D/config/config.conf" /etc/system-optimizer/config.conf
-    U="${SUDO_USER:-enigma}"
+    U="${SUDO_USER:-$(id -un)}"
     G="$(id -gn "$U" 2>/dev/null || echo "$U")"
     sed -i "s/^socket_group = .*/socket_group = $G/" /etc/system-optimizer/config.conf
     echo "config nainstalován (socket_group = $G)"

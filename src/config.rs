@@ -58,6 +58,17 @@ fn watch(id: &str, profile: &str, patterns: &[&str]) -> WatchRule {
     }
 }
 
+fn default_group() -> String {
+    std::process::Command::new("id")
+        .arg("-gn")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "root".to_string())
+}
+
 impl Config {
     /// Vestavěné výchozí hodnoty (použijí se i při chybějícím configu).
     pub fn defaults(runtime_dir: PathBuf) -> Config {
@@ -66,7 +77,7 @@ impl Config {
             default_profile: "normal".to_string(),
             normalize_on_start: true,
             dry_run: false,
-            socket_group: "enigma".to_string(),
+            socket_group: default_group(),
             log_lines: 50,
             temp_limit_c: 85.0,
             temp_recover_c: 80.0,
