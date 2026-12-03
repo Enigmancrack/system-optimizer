@@ -81,17 +81,20 @@ fn comm_of(pid: i32) -> String {
         .unwrap_or_default()
 }
 
-fn matches_obsidian(cfg: &Config, pid: i32) -> bool {
-    let pattern = cfg.obsidian_pattern.to_ascii_lowercase();
+/// Rozhoduje název procesu (`comm`), ne command line. Jinak by wing "našel"
+/// i vlastní CLI (`so obsidian` má v cmdline slovo obsidian) nebo shell, který
+/// ho spustil — a snižoval by prioritu sám sobě.
+pub fn is_obsidian_process(comm: &str, pattern: &str) -> bool {
+    let pattern = pattern.trim().to_ascii_lowercase();
     if pattern.is_empty() {
         return false;
     }
-    if comm_of(pid).to_ascii_lowercase().contains(&pattern) {
-        return true;
-    }
-    crate::mcp::cmdline(pid)
-        .map(|c| c.to_ascii_lowercase().contains(&pattern))
-        .unwrap_or(false)
+    let comm = comm.trim().to_ascii_lowercase();
+    comm == pattern || comm.starts_with(&pattern)
+}
+
+fn matches_obsidian(cfg: &Config, pid: i32) -> bool {
+    is_obsidian_process(&comm_of(pid), &cfg.obsidian_pattern)
 }
 
 /// Běžící procesy Obsidianu (všechny: hlavní, renderery, utility).
@@ -424,6 +427,16 @@ mod tests {
         // bez informace o popředí se priorita nesnižuje
         assert!(!d.background);
         assert!(d.lower.is_empty());
+    }
+
+    #[test]
+    fn process_name_not_command_line_decides() {
+        assert!(is_obsidian_process("obsidian", "obsidian"));
+        assert!(is_obsidian_process("Obsidian", "obsidian"));
+        // `so obsidian` / shell, který ho spustil: comm je bash, ne obsidian
+        assert!(!is_obsidian_process("bash", "obsidian"));
+        assert!(!is_obsidian_process("so", "obsidian"));
+        assert!(!is_obsidian_process("obsidian", ""));
     }
 
     #[test]

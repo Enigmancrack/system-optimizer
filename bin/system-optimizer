@@ -853,7 +853,7 @@ case "${1:-status}" in
     why) show_why ;;
     json | raw) show_json ;;
     version | -V | --version)
-        printf 'CLI 4.5\n'
+        printf 'CLI 4.5.1\n'
         system-optimizerd --version 2>/dev/null || echo "démon: nenainstalován"
         ;;
     completion) show_completion ;;

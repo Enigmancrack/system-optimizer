@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers
 follow [Semantic Versioning](https://semver.org/).
 
+## [4.5.1] — 2026-12-03
+
+### Fixed
+
+- Obsidian wing matched on the command line, so `so obsidian` and the shell
+  that ran it were detected as Obsidian and would have been reniced. Detection
+  now uses the process name (`comm`) only; a unit test pins the distinction.
+
+---
+
 ## [4.5.0] — 2026-12-03
 
 ### Added
