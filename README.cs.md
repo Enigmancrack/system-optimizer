@@ -16,7 +16,8 @@ notebook na baterii dostane jiný plán místo zápisů do sysfs, které tiše s
 | profily | `eco` / `normal` / `performance`: governor, EPP, boost, napájení GPU | cpufreq |
 | watchery | pozná běžící hru (Steam, Minecraft…) a drží `performance` | procfs |
 | teplotní pojistka | nad limitem zpět do `normal`, návrat pod spodní prahem | senzory |
-| úleva RAM | uvolní čistou cache a zkompaktuje paměť podle volné RAM / PSI | ≥2 GB |
+| úleva RAM v2 | stupňovitě podle tlaku: pagecache → slab+compact → `cgroup memory.reclaim`, s hysterezí proti cyklení | ≥2 GB |
+| ovládání GPU | detekce Intel/AMD/NVIDIA, teplota/utilizace/frekvence/příkon; profil se aplikuje tam, kde to driver dovolí (i915 clamp, amdgpu DPM, volitelně NVIDIA power limit), při stopu restore | DRM karta |
 | baseline sysctl | malá sada tuningů, při stopu vrácena | procfs |
 | snapshot/restore | každá zapsaná hodnota se pamatuje a vrátí | — |
 | hardwarový profil | `detect --json` pro skripty, `detect` pro člověka | — |
@@ -39,15 +40,29 @@ Jazyk výstupu je ve výchozím stavu angličtina: `--lang cs` (nebo `SO_LANG=cs
 | OS | démon | detekce |
 |---|---|---|
 | Linux | ano (sysfs/sysctl, systemd) | ano |
-| Windows | **zatím ne** — servisní vrstva je jen Linux | ne (hlásí `unsupported`) |
+| Windows | ano přes `windows/agent.ps1` (power scheme + CPU tuning, watcher, priorita, teplotní pojistka, GPU dle driveru, RAM úleva v2) | agent hlásí capability sám |
 | macOS | zatím ne | ne |
 
 Když něco chybí, nástroj to napíše a danou část vypne — místo aby předstíral, že
 tuní.
 
+## Windows
+
+```powershell
+cd windows
+.\agent.ps1 -Once -DryRun      # rozhodne, nic nemění
+.\agent.ps1 -Once              # jeden ostrý tik a vrátí stroj zpět
+.\install.ps1                  # naplánovaná úloha při logonu, skrytě, bez admina
+```
+
+Ověřeno na jednom referenčním stroji (HP OMEN 17-cm2xxx, i7-13700HX, RTX 4070):
+cyklus schémat, AC/DC tuning, watcher, návrat priority, cap na baterce,
+install/uninstall i dry-run. Na dalších PC je chování probe-first a hlásí se,
+ne předpokládá — matice ověření v [docs/WINDOWS-OMEN.md](docs/WINDOWS-OMEN.md).
+
 ## Ověření
 
-`cargo test` → 21 testů, `cargo build --release` projde, `detect --json` vrátí
+`cargo test` → 35 testů, `cargo build --release` projde, `detect --json` vrátí
 platný JSON.
 
 ## Licence

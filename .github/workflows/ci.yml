@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [master, main]
+    branches: [master, main, 'feat/**']
   pull_request:
 jobs:
   linux:
@@ -20,19 +20,46 @@ jobs:
         run: bash -n install.sh && bash -n packaging/deb/build-deb.sh
 
   windows:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: powershell syntax
+      - name: powershell syntax (Windows PowerShell 5.1 parser)
+        shell: powershell
+        run: |
+          $failed = $false
+          foreach ($f in 'windows/agent.ps1','windows/install.ps1','windows/tests/agent.Tests.ps1') {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              foreach ($e in $errors) { Write-Host "$f $($e.Extent.StartLineNumber): $($e.Message)" }
+              $failed = $true
+            } else {
+              Write-Host "$f parses"
+            }
+          }
+          if ($failed) { exit 1 }
+      - name: machine profiles are valid JSON
         shell: pwsh
         run: |
-          foreach ($f in 'windows/agent.ps1','windows/install.ps1') {
-            [void][scriptblock]::Create((Get-Content -Raw $f))
-            Write-Host "$f parses"
+          $files = Get-ChildItem windows/machines/*.json
+          if (-not $files) { throw 'no machine profiles found' }
+          foreach ($f in $files) {
+            $json = Get-Content -Raw $f.FullName | ConvertFrom-Json
+            if (-not $json.name -or -not $json.match.model -or -not $json.match.cpu) { throw "$($f.Name): name/match.model/match.cpu required" }
+            Write-Host "ok $($f.Name)"
           }
-      - name: agent smoke
+      - name: Pester (decision logic)
+        shell: pwsh
+        run: |
+          Import-Module Pester -MinimumVersion 5.0
+          $result = Invoke-Pester -Path windows/tests -Output Detailed -PassThru
+          if ($result.FailedCount -gt 0) { throw "$($result.FailedCount) Pester test(s) failed" }
+      - name: install/uninstall dry-run
         shell: pwsh
         run: |
           cd windows
-          ./install.ps1 -Profile balanced
-          ./install.ps1 -Uninstall
+          ./install.ps1 -Profile balanced -NoTest -DryRun

@@ -4,6 +4,58 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers
 follow [Semantic Versioning](https://semver.org/).
 
+## [4.4.0] — 2026-12-03
+
+### Added
+
+- **Windows agent rewrite** (`windows/agent.ps1`, 197 → ~1350 lines) — the
+  version verified on the HP OMEN 17-cm2xxx reference machine:
+  - agent-owned power schemes (`powercfg /duplicatescheme` + `/changename`),
+    never a built-in scheme; GUID tracked in `state.json` and deleted on restore;
+  - CPU tuning `PROCTHROTTLEMIN/MAX`, `PERFBOOSTMODE`, `SYSCOOLPOL` for AC and
+    DC, verified by reading the values back with `powercfg /qh`;
+  - three-source CPU temperature chain (thermal-zone perf class → perf counter →
+    ACPI WMI) and `nvidia-smi` for the GPU, guard at 90/82 °C with hysteresis;
+  - battery logic (`BatteryStatus.PowerOnline`), performance capped on battery,
+    `saver` under 30 %, `-AllowPerformanceOnBattery` to opt out;
+  - auto-boost state machine with the Linux enter/exit/hold/cooldown semantics;
+  - priority snapshot/restore, `agent.pid` + `stop.flag` graceful stop;
+  - log rotation at 1 MB, JSON status with capabilities and reasons;
+  - `-Once` leaves the machine as it found it unless `-Keep`, `-Restore` undoes
+    schemes, priorities and GPU limits.
+- **GPU detection and control** on both platforms (`src/gpu.rs`):
+  - Linux: every `/sys/class/drm/card*` (Intel i915/xe clamp, AMD amdgpu DPM
+    level, runtime PM), telemetry from hwmon/`gpu_busy_percent`/`pp_dpm_sclk`;
+    optional `nvidia-smi -pl`/`-lgc` behind config; snapshot/restore.
+  - Windows: all adapters via `Win32_VideoController` + `nvidia-smi`; power
+    limit and clock lock only when elevated and accepted by the driver, power
+    limit verified by read-back, clock lock marked unverified.
+  - `status.json` gains `gpu.cards[]` and `gpu.nvidia`, keeping the legacy
+    `cur_mhz`/`min_mhz`/`max_mhz` keys the CLI reads.
+- **RAM relief v2** on both platforms:
+  - Linux (`src/ram.rs`): ladder L1 pagecache → L2 slab+compact → L3
+    `memory.reclaim` on the three biggest user cgroups (budgeted, own cgroup
+    skipped), `SO_SYSFS_ROOT`/`SO_CGROUP_ROOT` test roots, hysteresis latch,
+    escalation after repeated weak passes.
+  - Windows: L1/L2 `EmptyWorkingSet` with process and byte budgets, foreground
+    process and protected list excluded, commit-charge trigger, hysteresis.
+  - `so ram` shows the level, hysteresis, budget and cumulative freed MB.
+
+### Changed
+
+- `socket_group` and `disk_device` are no longer hardcoded to the author's
+  machine: `auto` resolves to the invoking user's primary group and the block
+  device behind `/` (`nvme0n1p2` → `nvme0n1`); empty `disk_device` disables IO
+  metrics instead of measuring `sda` on a machine that has no `sda`.
+- `windows/install.ps1`: `-DryRun`/`-NoTest`, `RunLevel Highest` only from an
+  elevated shell, graceful stop (30 s, then that PID only), uninstall calls
+  `agent.ps1 -Restore`.
+- Windows CI: matrix `windows-latest` + `windows-2022`, parser check in Windows
+  PowerShell 5.1, machine-profile JSON validation, Pester run and
+  `install.ps1 -NoTest -DryRun` instead of a real scheme switch.
+
+---
+
 ## [4.3.0] — 2026-12-03
 
 ### Added

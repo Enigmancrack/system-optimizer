@@ -50,7 +50,8 @@ disk, and whether `gamemoderun`/`thermald` are installed. Every fact is also in
 | profiles | `eco` / `normal` / `performance`: CPU governor, EPP, boost, PCIe/GPU power | cpufreq |
 | watchers | detects running games (Steam, Minecraft, …) and holds `performance` while they run | procfs |
 | temperature guard | above the limit falls back to `normal`, returns at the lower threshold | thermal sensors |
-| RAM relief | frees clean page cache and compacts memory when free RAM or PSI crosses the line | ≥2 GB RAM |
+| RAM relief v2 | tiered under pressure: pagecache → slab+compact → `cgroup memory.reclaim`, with hysteresis so it cannot loop | ≥2 GB RAM |
+| GPU control | detects Intel/AMD/NVIDIA, reads temp/util/clocks/power; applies the profile where the driver allows it (i915 clamp, amdgpu DPM, optional NVIDIA power limit), restores on stop | a DRM card |
 | baseline sysctl | applies a small tuning set and reverts it on stop | procfs |
 | snapshot/restore | every written value is remembered and restored on stop | — |
 | hardware profile | `detect --json` for scripts, `detect` for humans | — |
@@ -85,18 +86,34 @@ system-optimizerd detect --lang cs      # also: de, es
 SO_LANG=de system-optimizerd detect
 ```
 
-> **Windows disclaimer.** The PowerShell agent (`windows/agent.ps1`) has never
-> been executed on a real Windows machine — it parses, and CI runs
-> install/uninstall, but the actual behaviour is unverified. Run
-> `powershell -File agent.ps1 -Once` first and read the output. The Linux
-> daemon is the tested path.
+## Windows
+
+`windows/agent.ps1` implements the same policy with what Windows actually has:
+an agent-owned power scheme (never a built-in one), per-setting CPU tuning
+verified with `powercfg /qh`, a `Get-Process` watcher, a thermal guard from the
+thermal-zone perf counter plus `nvidia-smi`, battery caps, auto-boost,
+priority snapshot/restore, tiered working-set trimming and GPU detection with
+control where the driver allows it.
+
+Verified on one reference machine (HP OMEN 17-cm2xxx, i7-13700HX, RTX 4070):
+scheme cycles, AC/DC tuning, watcher, priority restore, battery cap,
+install/uninstall and dry-run. On other PCs the behaviour is probe-first and
+reported, not assumed — details and the verification matrix live in
+[docs/WINDOWS-OMEN.md](docs/WINDOWS-OMEN.md).
+
+```powershell
+cd windows
+.\agent.ps1 -Once -DryRun      # decide, change nothing
+.\agent.ps1 -Once              # one real tick, then put the machine back
+.\install.ps1                  # scheduled task at logon, hidden, no admin
+```
 
 ## Compatibility
 
 | OS | daemon | detection |
 |---|---|---|
 | Linux | yes (sysfs/sysctl, systemd unit) | yes |
-| Windows | **yes** via `windows/agent.ps1` (power scheme, watcher, priority, temp guard; no RAM relief) | no (returns `unsupported`, never guesses) |
+| Windows | yes via `windows/agent.ps1` (power scheme + CPU tuning, watcher, priority, thermal guard, GPU control where the driver allows it, RAM relief v2) | `detect` not ported (the agent reports capabilities itself) |
 | macOS | not yet | no |
 
 The tool refuses to pretend: a capability that is missing is reported as `no`
@@ -106,7 +123,7 @@ file that does not exist. See `docs/COMPATIBILITY.md`.
 ## Verification
 
 ```
-cargo test           14 passed
+cargo test           35 passed
 cargo build --release   ok
 system-optimizerd detect --json   valid JSON on this machine
 ```
