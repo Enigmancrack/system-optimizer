@@ -20,7 +20,14 @@ jobs:
             -C target/release system-optimizerd \
             -C "$GITHUB_WORKSPACE" bin/system-optimizer config/config.conf \
             systemd/system-optimizer.service install.sh LICENSE README.md
+      - name: Package Windows agent
+        run: |
+          zip -r "system-optimizer-${GITHUB_REF_NAME}-windows.zip" \
+            windows/agent.ps1 windows/install.ps1 windows/machines windows/tests \
+            docs/WINDOWS-OMEN.md README.md LICENSE
       - uses: softprops/action-gh-release@v2
         with:
-          files: system-optimizer-*.tar.gz
+          files: |
+            system-optimizer-*.tar.gz
+            system-optimizer-*-windows.zip
           generate_release_notes: true
