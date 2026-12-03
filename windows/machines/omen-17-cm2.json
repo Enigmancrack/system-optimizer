@@ -1,0 +1,89 @@
+{
+  "name": "omen-17-cm2",
+  "description": "HP OMEN 17-cm2xxx (i7-13700HX + RTX 4070 Laptop) — the reference machine the Windows agent was verified on. Values come from measured runs, not from the datasheet.",
+  "match": {
+    "model": "*OMEN*17-cm2*",
+    "cpu": "*i7-13700HX*"
+  },
+  "thermal": {
+    "limit_c": 90,
+    "recover_c": 82,
+    "_comment": "Guard reads max(CPU ACPI thermal zone, nvidia-smi GPU). 90/82 C keeps the 13700HX out of the 100 C throttle range without making the fan ramp constantly."
+  },
+  "power": {
+    "performance": {
+      "min_ac": 50,
+      "min_dc": 20,
+      "max_ac": 100,
+      "max_dc": 100,
+      "boost_ac": 2,
+      "boost_dc": 1,
+      "cool_ac": 0,
+      "cool_dc": 0
+    },
+    "balanced": {
+      "min_ac": 5,
+      "min_dc": 5,
+      "max_ac": 100,
+      "max_dc": 100,
+      "boost_ac": 1,
+      "boost_dc": 1,
+      "cool_ac": 0,
+      "cool_dc": 0
+    },
+    "saver": {
+      "min_ac": 5,
+      "min_dc": 5,
+      "max_ac": 60,
+      "max_dc": 50,
+      "boost_ac": 0,
+      "boost_dc": 0,
+      "cool_ac": 1,
+      "cool_dc": 1
+    },
+    "_comment": "PROCTHROTTLEMIN/MAX in percent, PERFBOOSTMODE 0=disabled 1=enabled 2=aggressive, SYSCOOLPOL 0=active 1=passive. Verified with powercfg /qh after every write."
+  },
+  "watch": [
+    "steam",
+    "steamwebhelper",
+    "cs2",
+    "dota2",
+    "java",
+    "javaw",
+    "Minecraft*",
+    "dummynation"
+  ],
+  "auto": {
+    "enter_pct": 70,
+    "enter_s": 3,
+    "exit_pct": 40,
+    "exit_s": 20,
+    "hold_s": 15,
+    "cooldown_s": 10,
+    "_comment": "Same semantics as the Linux daemon: enter on sustained smoothed load, exit only after hold and below both thresholds, then a cooldown."
+  },
+  "ram_relief": {
+    "enabled": true,
+    "min_avail_pct": 10,
+    "release_pct": 16,
+    "commit_pct": 92,
+    "min_process_mb": 300,
+    "deep_process_mb": 100,
+    "max_processes": 24,
+    "budget_mb": 1536,
+    "deep_budget_mb": 4096,
+    "cooldown_s": 120,
+    "escalate_after": 2,
+    "protect_foreground": true
+  },
+  "gpu": {
+    "enabled": true,
+    "control": true,
+    "power_limit_w": 0,
+    "game_power_limit_w": 0,
+    "guard_power_limit_w": 0,
+    "clock_lock": "",
+    "game_clock_lock": "",
+    "_comment": "All limits are opt-in (0/empty = detect only). nvidia-smi -pl/-lgc need an elevated agent; this laptop's driver accepts neither, so the capability line says so instead of pretending."
+  }
+}
