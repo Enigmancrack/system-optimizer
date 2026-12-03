@@ -265,6 +265,13 @@ pub fn optimize(cfg: &Config, level: u8) -> (bool, String, i64) {
         }
     }
 
+    // drop_caches sníží MemAvailable okamžitě (čisté stránky zmizí z cache)
+    // a jádro je začne znovu počítat až v dalších ms; bez krátké pauzy vyjde
+    // záporné "uvolněno". Krátký odklad dá poctivé číslo a záporné hodnoty
+    // stejně nikdy nehlásíme.
+    if !actions.is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
     let avail_after = read_meminfo().avail_kb;
     let freed_mb = (avail_after as i64 - avail_before as i64) / 1024 + reclaim_mb;
     if actions.is_empty() {

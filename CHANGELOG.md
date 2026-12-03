@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers
 follow [Semantic Versioning](https://semver.org/).
 
+## [4.5.2] — 2026-12-03
+
+### Fixed
+
+- RAM relief reported a negative "freed" amount right after `drop_caches`,
+  because `MemAvailable` drops for a few milliseconds before the kernel
+  recomputes it. The measurement now waits 300 ms and never reports below zero.
+
+---
+
 ## [4.5.1] — 2026-12-03
 
 ### Fixed
