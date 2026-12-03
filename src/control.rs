@@ -118,7 +118,11 @@ impl Daemon {
             "ram-now" => {
                 let (ok, detail, freed) = crate::ram::force(&self.cfg);
                 let now = now_epoch();
-                crate::ram::record(&mut self.ram_state, now, "ruční uvolnění", &detail, freed);
+                let planet = crate::ram::Plan {
+                    level: 3,
+                    reason: "ruční uvolnění".to_string(),
+                };
+                crate::ram::record(&mut self.ram_state, now, &planet, &detail, freed);
                 if ok {
                     self.log(&format!(
                         "RAM optimizer: ručně → {detail} (uvolněno ~{freed} MB)"
@@ -269,8 +273,8 @@ impl Daemon {
             esc(&m.max_pct)
         ));
         o.push_str(&format!(
-            "\"gpu\": {{\"cur_mhz\": {}, \"min_mhz\": {}, \"max_mhz\": {}}},\n",
-            m.gpu_cur, m.gpu_min, m.gpu_max
+            "\"gpu\": {},\n",
+            crate::gpu::status_json(&crate::gpu::detect_cached())
         ));
         o.push_str(&format!(
             "\"mem\": {{\"total_mb\": {}, \"avail_mb\": {}, \"used_pct\": {}}},\n",

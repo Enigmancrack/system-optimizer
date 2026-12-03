@@ -371,12 +371,23 @@ pub fn detect() -> HardwareProfile {
         None => Capability::no("io-scheduler", "no block device exposes a scheduler"),
     });
 
-    let gpu = ["/sys/class/drm/card0/device/vendor"]
-        .iter()
-        .find_map(|p| read(p))
-        .map(|v| v.trim().to_string());
-    capabilities.push(match gpu {
-        Some(v) => Capability::yes("gpu", format!("drm card0 vendor {v}")),
+    let gpu_cards = crate::gpu::detect();
+    capabilities.push(match gpu_cards.first() {
+        Some(g) => Capability::yes(
+            "gpu",
+            format!(
+                "{} {} ({}, control {}){}",
+                g.vendor,
+                g.pci,
+                g.driver,
+                g.control,
+                if gpu_cards.len() > 1 {
+                    format!(", +{} more", gpu_cards.len() - 1)
+                } else {
+                    String::new()
+                }
+            ),
+        ),
         None => Capability::no("gpu", "no drm card: GPU power hints are skipped"),
     });
 

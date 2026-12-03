@@ -193,6 +193,17 @@ print("S_RAM_FREED=%s" % q(str(rm.get("last_freed_mb") or 0)))
 print("S_RAM_REASON=%s" % q(str(rm.get("last_reason") or "")))
 print("S_RAM_MINPCT=%s" % q(str(rm.get("min_avail_pct") or 0)))
 print("S_RAM_PSILIM=%s" % q(str(rm.get("psi_limit") or 0)))
+print("S_RAM_LEVEL=%s" % q(str(rm.get("level") or 0)))
+print("S_RAM_HITS=%s" % q(str(rm.get("hits") or 0)))
+print("S_RAM_LATCH=%s" % q("1" if rm.get("latched") else "0"))
+print("S_RAM_TOTAL=%s" % q(str(rm.get("freed_total_mb") or 0)))
+print("S_RAM_RELEASE=%s" % q(str(rm.get("release_pct") or 0)))
+print("S_RAM_BUDGET=%s" % q(str(rm.get("reclaim_budget_mb") or 0)))
+gv = v("gpu") or {}
+print("S_GPUCOUNT=%s" % q(str(len(gv.get("cards") or []) + (1 if (gv.get("nvidia") or {}).get("present") else 0))))
+print("S_GPUTEMP=%s" % q(str((gv.get("nvidia") or {}).get("temp_c") or 0)))
+print("S_GPUPOWER=%s" % q(str((gv.get("nvidia") or {}).get("power_w") or 0)))
+print("S_GPULIMIT=%s" % q(str((gv.get("nvidia") or {}).get("power_limit_w") or 0)))
 PY
 }
 
@@ -345,6 +356,10 @@ render() {
         printf 'režim  %s● %s%s   %s(%s)%s\n' "$color" "$mode" "$R" "$D" "$S_REASON" "$R"
         printf 'běží   %sh %02dm · load %s · GPU %s MHz · EPP %s\n' \
             "$h" "$m" "$S_LOAD" "$S_GPUCUR" "$S_EPP"
+        if [ "$S_GPUTEMP" != "0" ] && [ -n "$S_GPUTEMP" ]; then
+            printf 'GPU    %s °C · %s W (limit %s W)\n' \
+                "$S_GPUTEMP" "$S_GPUPOWER" "$S_GPULIMIT"
+        fi
         printf '\n'
         printf 'CPU   %s%s%s %3s%%  %s/%s GHz  %s%s%s%s  gov:%s\n' \
             "$(pctcolor "$S_CPU")" "$(bar "$S_CPU")" "$R" "$S_CPU" \
@@ -500,10 +515,13 @@ show_ram() {
     printf '  volná paměť     : %s MB (%s%%)\n' "$S_RAM_AVAIL" "$S_RAM_PCT"
     printf '  uvolnitelné     : %s MB (cache+buffers)\n' "$S_RAM_RECLAIM"
     printf '  spouští se při   : < %s%% volné paměti nebo PSI tlak ≥ %s\n' "$S_RAM_MINPCT" "$S_RAM_PSILIM"
+    printf '  hystereze        : ticho až do %s%% volné paměti\n' "$S_RAM_RELEASE"
+    printf '  stupeň údržby    : L%s%s (cgroup reclaim ≤ %s MB)\n' \
+        "$S_RAM_LEVEL" "$([ "$S_RAM_LATCH" = "1" ] && echo ", čeká na zotavení")" "$S_RAM_BUDGET"
     if [ "$S_RAM_PAUSED" = "1" ]; then
         echo "  stav            : POZASTAVENO (běží TURBO/hra — nešahat)"
     fi
-    printf '  zásahů celkem   : %s\n' "$S_RAM_RUNS"
+    printf '  zásahů celkem   : %s (uvolněno celkem %s MB)\n' "$S_RAM_RUNS" "$S_RAM_TOTAL"
     if [ -n "$S_RAM_REASON" ]; then
         printf '  naposledy       : %s (uvolněno %s MB)\n' "$S_RAM_REASON" "$S_RAM_FREED"
     fi

@@ -5,6 +5,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Minimální úbytek (MB), který se počítá jako úspěšné uvolnění RAM.
+/// Menší úspěch zvyšuje čítač a příští zásah jde o stupeň výš.
+pub const RAM_MIN_FREED_MB: i64 = 32;
+
 #[derive(Clone)]
 pub struct WatchRule {
     pub id: String,
@@ -45,6 +49,20 @@ pub struct Config {
     pub ram_drop_mode: u8,
     pub ram_compact: bool,
     pub ram_pause_in_performance: bool,
+    /// O kolik procent nad min_avail_pct se musí paměť zotavit, aby se latch uvolnil.
+    pub ram_hysteresis_pct: f64,
+    /// Kolik neúspěšných zásahů za sebou posune údržbu na další stupeň.
+    pub ram_escalate_after: u32,
+    /// Strop pro cgroup memory.reclaim na jeden zásah.
+    pub ram_reclaim_budget_mb: u64,
+    pub ram_cgroup_reclaim: bool,
+    // ── GPU ──────────────────────────────────────────────────────────────────
+    pub gpu_enabled: bool,
+    pub gpu_control: bool,
+    /// NVIDIA power limit, 0 = nezasahovat (jen telemetrie).
+    pub gpu_nvidia_power_limit_w: u64,
+    /// NVIDIA clock lock "min,max" v MHz, prázdné = nezasahovat.
+    pub gpu_nvidia_clock_lock: String,
     // ── MCP wing ─────────────────────────────────────────────────────────────
     pub mcp_enabled: bool,
     /// `orphans` (default, safe) or `duplicates` (opt-in, also trims idle extras).
@@ -65,6 +83,67 @@ fn watch(id: &str, profile: &str, patterns: &[&str]) -> WatchRule {
         profile: profile.to_string(),
         patterns: patterns.iter().map(|s| s.to_string()).collect(),
     }
+}
+
+/// Jak se jmenuje blokové zařízení bez oddílu ("nvme0n1p2" → "nvme0n1",
+/// "sda2" → "sda", "mmcblk0p1" → "mmcblk0"). Čistě textová operace.
+pub fn strip_partition(name: &str) -> String {
+    let bytes = name.as_bytes();
+    let mut end = name.len();
+    while end > 0 && bytes[end - 1].is_ascii_digit() {
+        end -= 1;
+    }
+    if end == name.len() {
+        return name.to_string();
+    }
+    let mut cut = end;
+    if cut > 1
+        && bytes[cut - 1] == b'p'
+        && name[..cut - 1]
+            .chars()
+            .last()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false)
+    {
+        cut -= 1;
+    }
+    name[..cut].to_string()
+}
+
+fn is_virtual_block(name: &str) -> bool {
+    ["loop", "ram", "zram", "dm-", "sr", "md", "fd", "nbd"]
+        .iter()
+        .any(|p| name.starts_with(p))
+}
+
+/// Zařízení pro IO metriky: root filesystem, jinak první fyzický disk.
+/// Nikdy nevrací vymyšlené jméno — prázdný řetězec znamená "IO metriky vypnuté".
+pub fn default_disk_device() -> String {
+    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+        for line in mounts.lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() >= 2 && f[1] == "/" {
+                if let Some(dev) = f[0].strip_prefix("/dev/") {
+                    let base = strip_partition(dev);
+                    if !is_virtual_block(&base) && Path::new("/sys/block").join(&base).exists() {
+                        return base;
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir("/sys/block") {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| !is_virtual_block(n))
+            .collect();
+        names.sort();
+        if let Some(first) = names.into_iter().next() {
+            return first;
+        }
+    }
+    String::new()
 }
 
 fn default_group() -> String {
@@ -105,7 +184,7 @@ impl Config {
             auto_cooldown_s: 10,
             baseline_apply: true,
             baseline_reapply_s: 300,
-            disk_device: "sda".to_string(),
+            disk_device: default_disk_device(),
             ram_enabled: true,
             ram_min_avail_pct: 10.0,
             ram_psi_limit: 5.0,
@@ -113,6 +192,14 @@ impl Config {
             ram_drop_mode: 1,
             ram_compact: true,
             ram_pause_in_performance: true,
+            ram_hysteresis_pct: 6.0,
+            ram_escalate_after: 2,
+            ram_reclaim_budget_mb: 512,
+            ram_cgroup_reclaim: true,
+            gpu_enabled: true,
+            gpu_control: true,
+            gpu_nvidia_power_limit_w: 0,
+            gpu_nvidia_clock_lock: String::new(),
             mcp_enabled: true,
             mcp_policy: "orphans".to_string(),
             mcp_interval_s: 120,
@@ -204,7 +291,13 @@ impl Config {
                         c.normalize_on_start = parse_bool(val, c.normalize_on_start)
                     }
                     "dry_run" => c.dry_run = parse_bool(val, c.dry_run),
-                    "socket_group" => c.socket_group = val.to_string(),
+                    "socket_group" => {
+                        c.socket_group = if val.is_empty() || val.eq_ignore_ascii_case("auto") {
+                            default_group()
+                        } else {
+                            val.to_string()
+                        }
+                    }
                     "log_lines" => {
                         c.log_lines = val.parse::<usize>().unwrap_or(c.log_lines).clamp(5, 1000)
                     }
@@ -230,7 +323,13 @@ impl Config {
                         c.baseline_reapply_s =
                             val.parse::<u64>().unwrap_or(c.baseline_reapply_s).max(10)
                     }
-                    "disk_device" => c.disk_device = val.to_string(),
+                    "disk_device" => {
+                        c.disk_device = if val.is_empty() || val.eq_ignore_ascii_case("auto") {
+                            default_disk_device()
+                        } else {
+                            val.to_string()
+                        }
+                    }
                     _ => {}
                 },
                 "baseline" => match key {
@@ -239,6 +338,18 @@ impl Config {
                         c.baseline_reapply_s =
                             val.parse::<u64>().unwrap_or(c.baseline_reapply_s).max(10)
                     }
+                    "gpu" => match key {
+                        "enabled" => c.gpu_enabled = parse_bool(val, c.gpu_enabled),
+                        "control" => c.gpu_control = parse_bool(val, c.gpu_control),
+                        "nvidia_power_limit_w" => {
+                            c.gpu_nvidia_power_limit_w = val
+                                .parse::<u64>()
+                                .unwrap_or(c.gpu_nvidia_power_limit_w)
+                                .min(1000)
+                        }
+                        "nvidia_clock_lock" => c.gpu_nvidia_clock_lock = val.to_string(),
+                        _ => {}
+                    },
                     "mcp" => match key {
                         "enabled" => c.mcp_enabled = parse_bool(val, c.mcp_enabled),
                         "policy" => {
@@ -379,6 +490,27 @@ impl Config {
                     "compact" => c.ram_compact = parse_bool(val, c.ram_compact),
                     "pause_in_performance" => {
                         c.ram_pause_in_performance = parse_bool(val, c.ram_pause_in_performance)
+                    }
+                    "hysteresis_pct" => {
+                        c.ram_hysteresis_pct = val
+                            .parse::<f64>()
+                            .unwrap_or(c.ram_hysteresis_pct)
+                            .clamp(0.0, 50.0)
+                    }
+                    "escalate_after" => {
+                        c.ram_escalate_after = val
+                            .parse::<u32>()
+                            .unwrap_or(c.ram_escalate_after)
+                            .clamp(1, 16)
+                    }
+                    "reclaim_budget_mb" => {
+                        c.ram_reclaim_budget_mb = val
+                            .parse::<u64>()
+                            .unwrap_or(c.ram_reclaim_budget_mb)
+                            .clamp(0, 65536)
+                    }
+                    "cgroup_reclaim" => {
+                        c.ram_cgroup_reclaim = parse_bool(val, c.ram_cgroup_reclaim)
                     }
                     _ => {}
                 },

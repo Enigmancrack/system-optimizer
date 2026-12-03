@@ -55,6 +55,7 @@ pub struct Daemon {
     pub(crate) cfg: Config,
     pub(crate) cfg_path: PathBuf,
     pub(crate) snapshot: Snapshot,
+    pub(crate) gpu_snapshot: crate::gpu::GpuSnapshot,
     pub(crate) manual: Option<String>,
     pub(crate) holds: BTreeMap<String, Hold>,
     pub(crate) effective: String,
@@ -132,6 +133,7 @@ impl Daemon {
             cfg,
             cfg_path,
             snapshot: Snapshot::default(),
+            gpu_snapshot: crate::gpu::GpuSnapshot::default(),
             manual: None,
             holds: BTreeMap::new(),
             effective: String::new(),
@@ -178,7 +180,13 @@ impl Daemon {
 
     pub fn run(&mut self) -> std::io::Result<()> {
         self.snapshot = read_snapshot();
+        self.gpu_snapshot = crate::gpu::read_snapshot();
         self.log("start démona (v4, std-only)");
+        let gpu_cards = crate::gpu::detect();
+        self.log(&format!("gpu: {}", crate::gpu::summarize(&gpu_cards)));
+        if gpu_cards.is_empty() && !crate::gpu::nvidia_present() {
+            self.log("gpu: žádná karta — GPU ovládání se přeskakuje");
+        }
         self.metrics = self.sampler.sample(&self.cfg);
         self.update_watch_holds();
         self.update_thermal();
@@ -198,6 +206,7 @@ impl Daemon {
             self.log("normalizace: snapshot GPU/EPP srovnán (žádný zbytek TURBO)");
         }
         apply_profile(&self.cfg, &self.effective, &self.snapshot, self.thermal);
+        self.apply_gpu();
         self.applied_thermal = self.thermal;
         self.log(&format!(
             "start: profil {} ({})",
@@ -262,23 +271,31 @@ impl Daemon {
         }
     }
 
-    /// RAM optimizer: uvolní cache, když je málo paměti nebo tlak (mimo TURBO).
+    /// RAM optimizer: stupňovitá údržba, když je málo paměti nebo tlak (mimo TURBO).
     fn maybe_ram(&mut self) {
         let now = now_epoch();
-        let reason = match crate::ram::should_run(&self.cfg, &self.ram_state, now, &self.effective)
-        {
-            Some(r) => r,
+        let planet = match crate::ram::plan(&self.cfg, &mut self.ram_state, now, &self.effective) {
+            Some(p) => p,
             None => return,
         };
-        let (ok, detail, freed) =
-            crate::ram::optimize(&self.cfg, self.cfg.ram_drop_mode, self.cfg.ram_compact);
-        crate::ram::record(&mut self.ram_state, now, &reason, &detail, freed);
+        let (ok, detail, freed) = crate::ram::optimize(&self.cfg, planet.level);
+        crate::ram::record(&mut self.ram_state, now, &planet, &detail, freed);
         if ok {
             self.log(&format!(
-                "RAM optimizer: {reason} → {detail} (uvolněno ~{freed} MB)"
+                "RAM optimizer: {} → {} (uvolněno ~{freed} MB)",
+                planet.reason, detail
             ));
         } else {
             self.log(&format!("RAM optimizer: selhalo ({detail})"));
+        }
+    }
+
+    /// GPU část profilu. Volá se tam, kde apply_profile — karty se ovládají
+    /// stejně jako CPU (a se stejným snapshotem/restore).
+    fn apply_gpu(&mut self) {
+        let actions = crate::gpu::apply(&self.cfg, &self.effective, &self.gpu_snapshot);
+        for a in actions {
+            self.log(&format!("GPU: {a}"));
         }
     }
 
@@ -488,6 +505,7 @@ impl Daemon {
             crate::sysfs::profile_drift(&self.cfg, &self.effective, &self.snapshot, self.thermal);
         if !drift.is_empty() {
             apply_profile(&self.cfg, &self.effective, &self.snapshot, self.thermal);
+            self.apply_gpu();
             self.applied_thermal = self.thermal;
             self.log(&format!(
                 "watchdog: drift ({}) → znovu aplikuji profil {}",
@@ -663,6 +681,7 @@ impl Daemon {
         }
         if apply && (eff != self.effective || self.thermal != self.applied_thermal) {
             apply_profile(&self.cfg, &eff, &self.snapshot, self.thermal);
+            self.apply_gpu();
             self.applied_thermal = self.thermal;
             if eff != self.effective {
                 let cap = if self.thermal && self.cfg.thermal_max_pct > 0 {
@@ -711,6 +730,7 @@ impl Daemon {
     fn shutdown(&mut self) {
         self.log("stop: obnovuji původní hodnoty (snapshot)");
         restore_snapshot(&self.cfg, &self.snapshot);
+        crate::gpu::restore(&self.cfg, &self.gpu_snapshot);
         let _ = fs::remove_file(&self.socket_path);
         let _ = fs::remove_file(&self.status_path);
     }

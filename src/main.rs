@@ -26,6 +26,7 @@ mod config;
 mod control;
 mod daemon;
 mod detect;
+mod gpu;
 mod i18n;
 mod mcp;
 mod ram;
@@ -36,7 +37,7 @@ mod system;
 use std::env;
 use std::path::PathBuf;
 
-pub const VERSION: &str = "4.2";
+pub const VERSION: &str = "4.4";
 
 fn main() {
     let args: Vec<String> = env::args().collect();
