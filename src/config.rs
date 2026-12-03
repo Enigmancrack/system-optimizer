@@ -45,6 +45,15 @@ pub struct Config {
     pub ram_drop_mode: u8,
     pub ram_compact: bool,
     pub ram_pause_in_performance: bool,
+    // ── MCP wing ─────────────────────────────────────────────────────────────
+    pub mcp_enabled: bool,
+    /// `orphans` (default, safe) or `duplicates` (opt-in, also trims idle extras).
+    pub mcp_policy: String,
+    pub mcp_interval_s: u64,
+    pub mcp_keep_per_name: usize,
+    pub mcp_idle_ticks_max: u64,
+    pub mcp_pause_in_performance: bool,
+    pub mcp_patterns: Vec<String>,
     pub sysctl: Vec<(String, String)>,
     pub watch: Vec<WatchRule>,
     pub runtime_dir: PathBuf,
@@ -104,6 +113,20 @@ impl Config {
             ram_drop_mode: 1,
             ram_compact: true,
             ram_pause_in_performance: true,
+            mcp_enabled: true,
+            mcp_policy: "orphans".to_string(),
+            mcp_interval_s: 120,
+            mcp_keep_per_name: 1,
+            mcp_idle_ticks_max: 100,
+            mcp_pause_in_performance: false,
+            mcp_patterns: vec![
+                "playwright-mcp".to_string(),
+                "scrapling".to_string(),
+                "context7-mcp".to_string(),
+                "crawl4ai_server".to_string(),
+                "seznam-mcp".to_string(),
+                "sandbox-mcp".to_string(),
+            ],
             sysctl: vec![
                 ("vm.swappiness".into(), "10".into()),
                 ("vm.vfs_cache_pressure".into(), "50".into()),
@@ -216,6 +239,47 @@ impl Config {
                         c.baseline_reapply_s =
                             val.parse::<u64>().unwrap_or(c.baseline_reapply_s).max(10)
                     }
+                    "mcp" => match key {
+                        "enabled" => c.mcp_enabled = parse_bool(val, c.mcp_enabled),
+                        "policy" => {
+                            let v = val.trim().to_lowercase();
+                            if v == "orphans" || v == "duplicates" {
+                                c.mcp_policy = v;
+                            }
+                        }
+                        "interval_s" => {
+                            c.mcp_interval_s = val
+                                .parse::<u64>()
+                                .unwrap_or(c.mcp_interval_s)
+                                .clamp(5, 86400)
+                        }
+                        "keep_per_name" => {
+                            c.mcp_keep_per_name = val
+                                .parse::<usize>()
+                                .unwrap_or(c.mcp_keep_per_name)
+                                .clamp(1, 16)
+                        }
+                        "idle_ticks_max" => {
+                            c.mcp_idle_ticks_max = val
+                                .parse::<u64>()
+                                .unwrap_or(c.mcp_idle_ticks_max)
+                                .clamp(10, 100_000)
+                        }
+                        "pause_in_performance" => {
+                            c.mcp_pause_in_performance = parse_bool(val, c.mcp_pause_in_performance)
+                        }
+                        "patterns" => {
+                            let list: Vec<String> = val
+                                .split(',')
+                                .map(|s| s.trim().to_lowercase())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if !list.is_empty() {
+                                c.mcp_patterns = list;
+                            }
+                        }
+                        _ => {}
+                    },
                     "sysctl" => {
                         c.sysctl.clear();
                         for part in val.split(';') {

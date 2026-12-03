@@ -91,6 +91,30 @@ impl Daemon {
                 RELOAD.store(true, std::sync::atomic::Ordering::SeqCst);
                 "OK reload".to_string()
             }
+            "mcp-on" => {
+                self.cfg.mcp_enabled = true;
+                self.mcp_state.last_run_ts = 0;
+                self.log("MCP wing: zapnuto");
+                "OK mcp-on".to_string()
+            }
+            "mcp-off" => {
+                self.cfg.mcp_enabled = false;
+                self.log("MCP wing: vypnuto");
+                "OK mcp-off".to_string()
+            }
+            "mcp-now" => {
+                let now = now_epoch();
+                let (killed, freed, _detail) =
+                    crate::mcp::enforce(&self.cfg, &mut self.mcp_state, now);
+                if killed > 0 {
+                    self.log(&format!(
+                        "MCP wing: ručně ukončeno {killed} procesů (~{freed} MB)"
+                    ));
+                } else {
+                    self.log("MCP wing: nic k ukončení (žádní osiřelí)");
+                }
+                format!("OK mcp killed={killed} freed_mb={freed}")
+            }
             "ram-now" => {
                 let (ok, detail, freed) = crate::ram::force(&self.cfg);
                 let now = now_epoch();
@@ -338,6 +362,10 @@ impl Daemon {
         o.push_str(&format!(
             "\"ram\": {},\n",
             crate::ram::status_json(&self.cfg, &self.ram_state, &self.effective)
+        ));
+        o.push_str(&format!(
+            "\"mcp\": {},\n",
+            crate::mcp::status_json(&self.cfg, &self.mcp_state, &self.effective)
         ));
         let acts: Vec<String> = self
             .actions

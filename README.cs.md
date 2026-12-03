@@ -20,6 +20,7 @@ notebook na baterii dostane jiný plán místo zápisů do sysfs, které tiše s
 | baseline sysctl | malá sada tuningů, při stopu vrácena | procfs |
 | snapshot/restore | každá zapsaná hodnota se pamatuje a vrátí | — |
 | hardwarový profil | `detect --json` pro skripty, `detect` pro člověka | — |
+| MCP wing | hlídá MCP servery spuštěné agenty a ukončuje ty, které už nikdo nevlastní (`so mcp`, viz [docs/MCP-WING.md](docs/MCP-WING.md)) | procfs |
 
 ## Rychlý start (Linux)
 
@@ -46,7 +47,7 @@ tuní.
 
 ## Ověření
 
-`cargo test` → 8 testů, `cargo build --release` projde, `detect --json` vrátí
+`cargo test` → 21 testů, `cargo build --release` projde, `detect --json` vrátí
 platný JSON.
 
 ## Licence

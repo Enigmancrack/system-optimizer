@@ -179,7 +179,7 @@ impl Sampler {
             }
         }
         m.freq_mhz = freq / 1000;
-        m.avg_mhz = if fn_ > 0 { fsum / fn_ / 1000 } else { 0 };
+        m.avg_mhz = fsum.checked_div(fn_).map(|v| v / 1000).unwrap_or(0);
 
         // --- příkon balíku (RAPL; démon běží jako root, jinak known=false) ---
         if let Some(cur) = read_file("/sys/class/powercap/intel-rapl:0/energy_uj")
@@ -367,7 +367,7 @@ impl Sampler {
         m.top_mem = mem_list;
 
         // TOP SWAP: VmSwap z /proc/<pid>/status je dražší, stačí jednou za ~10 s.
-        if self.tick % 20 == 0 {
+        if self.tick.is_multiple_of(20) {
             let mut swap_agg: HashMap<String, (u64, u32)> = HashMap::new();
             for p in &self.procs {
                 if p.name.starts_with('[') {
@@ -499,10 +499,7 @@ fn display_name(cmdline: &str, comm: &str) -> String {
     let mut n = if first.is_empty() {
         comm.to_string()
     } else {
-        let tail = first
-            .rsplit(|c| c == '/' || c == '\\')
-            .next()
-            .unwrap_or(first);
+        let tail = first.rsplit(['/', '\\']).next().unwrap_or(first);
         if tail.is_empty() {
             first.to_string()
         } else {

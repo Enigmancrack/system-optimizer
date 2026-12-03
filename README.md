@@ -54,6 +54,7 @@ disk, and whether `gamemoderun`/`thermald` are installed. Every fact is also in
 | baseline sysctl | applies a small tuning set and reverts it on stop | procfs |
 | snapshot/restore | every written value is remembered and restored on stop | — |
 | hardware profile | `detect --json` for scripts, `detect` for humans | — |
+| MCP wing | reports agent-spawned MCP servers and terminates the ones nothing owns (`so mcp`, see [docs/MCP-WING.md](docs/MCP-WING.md)) | procfs |
 
 ## Install
 

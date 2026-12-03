@@ -27,6 +27,7 @@ mod control;
 mod daemon;
 mod detect;
 mod i18n;
+mod mcp;
 mod ram;
 mod sampler;
 mod sysfs;

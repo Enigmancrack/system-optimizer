@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
+use crate::mcp::McpState;
 use crate::ram::RamState;
 use crate::sampler::{Metrics, Sampler};
 use crate::sysfs::{
@@ -93,6 +94,7 @@ pub struct Daemon {
     pub(crate) last_base_apply: Instant,
     pub(crate) last_watchdog: Instant,
     pub(crate) ram_state: RamState,
+    pub(crate) mcp_state: McpState,
     pub(crate) listener: UnixListener,
     pub(crate) socket_path: PathBuf,
     pub(crate) status_path: PathBuf,
@@ -126,6 +128,7 @@ impl Daemon {
         }
         Ok(Daemon {
             ram_state: crate::ram::init(&cfg),
+            mcp_state: crate::mcp::init(&cfg),
             cfg,
             cfg_path,
             snapshot: Snapshot::default(),
@@ -239,7 +242,24 @@ impl Daemon {
             self.profile_watchdog();
         }
         self.maybe_ram();
+        self.maybe_mcp();
         self.write_status();
+    }
+
+    /// MCP wing: ukončí MCP servery, které už nikdo nevlastní (orphans), volitelně
+    /// i nečinné duplicity. Děti živého enginu se nikdy nekillují.
+    fn maybe_mcp(&mut self) {
+        let now = now_epoch();
+        if !crate::mcp::should_run(&self.cfg, &self.mcp_state, now, &self.effective) {
+            return;
+        }
+        let (killed, freed, detail) = crate::mcp::enforce(&self.cfg, &mut self.mcp_state, now);
+        self.mcp_state.last_run_ts = now;
+        if killed > 0 {
+            self.log(&format!(
+                "MCP wing: ukončeno {killed} osiřelých/duplicitních serverů ({detail}), ~{freed} MB"
+            ));
+        }
     }
 
     /// RAM optimizer: uvolní cache, když je málo paměti nebo tlak (mimo TURBO).
@@ -705,9 +725,8 @@ impl Daemon {
 }
 
 fn pct_u8(done: u64, total: u64) -> u8 {
-    if total == 0 {
-        100
-    } else {
-        (done.saturating_mul(100) / total).min(100) as u8
-    }
+    done.saturating_mul(100)
+        .checked_div(total)
+        .map(|v| v.min(100) as u8)
+        .unwrap_or(100)
 }

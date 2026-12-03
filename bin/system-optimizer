@@ -41,6 +41,7 @@ DIAGNOSTIKA
   so top                top procesy (RAM/CPU/swap)
   so log [n]            poslední akce démona (15)
   so ram [now|on|off]   RAM optimizer: stav / uvolnit hned / zapnout / vypnout
+  so mcp [now|on|off]   MCP wing: stav / uklidit osiřelé servery / zapnout / vypnout
   so tune [apply]       baseline sysctl: stav / obnovit hned
   so reload             znovu načíst konfiguraci démona
   so completion         bash doplňování (eval "$(so completion)")
@@ -172,6 +173,18 @@ print("S_ACTIONS=%s" % q("\n".join("%d\t%s" % (a.get("ts", 0), a.get("msg", ""))
 rm = v("ram") or {}
 print("S_RAM_EN=%s" % q("1" if rm.get("enabled") else "0"))
 print("S_RAM_PAUSED=%s" % q("1" if rm.get("paused") else "0"))
+mp = v("mcp") or {}
+print("S_MCP_EN=%s" % q("1" if mp.get("enabled") else "0"))
+print("S_MCP_POLICY=%s" % q(str(mp.get("policy") or "-")))
+print("S_MCP_PROCS=%s" % q(str(mp.get("processes") or 0)))
+print("S_MCP_GROUPS=%s" % q(str(mp.get("groups") or 0)))
+print("S_MCP_ORPHANS=%s" % q(str(mp.get("orphans") or 0)))
+print("S_MCP_RSS=%s" % q(str(mp.get("rss_mb") or 0)))
+print("S_MCP_RUNS=%s" % q(str(mp.get("runs") or 0)))
+print("S_MCP_KILLED=%s" % q(str(mp.get("killed_total") or 0)))
+print("S_MCP_FREED=%s" % q(str(mp.get("freed_mb_total") or 0)))
+print("S_MCP_LAST=%s" % q(str(mp.get("last_reason") or "")))
+print("S_MCP_IVL=%s" % q(str(mp.get("interval_s") or 0)))
 print("S_RAM_AVAIL=%s" % q(str(rm.get("avail_mb") or 0)))
 print("S_RAM_PCT=%s" % q(str(rm.get("avail_pct") or 0)))
 print("S_RAM_RECLAIM=%s" % q(str(rm.get("reclaimable_mb") or 0)))
@@ -353,6 +366,14 @@ render() {
             printf 'RAM   volných %s MB (%s%%) · uvolnitelných %s MB%s\n' \
                 "$S_RAM_AVAIL" "$S_RAM_PCT" "$S_RAM_RECLAIM" "$ramnote"
         fi
+        if [ "$S_MCP_EN" = "1" ] && [ "${S_MCP_PROCS:-0}" != "0" ]; then
+            local mcpnote=""
+            if [ "${S_MCP_KILLED:-0}" != "0" ]; then
+                mcpnote=" · ukončeno ${S_MCP_KILLED} (${S_MCP_FREED} MB)"
+            fi
+            printf 'MCP   %s procesů / %s skupin · %s osiřelých · %s MB%s\n' \
+                "$S_MCP_PROCS" "$S_MCP_GROUPS" "$S_MCP_ORPHANS" "$S_MCP_RSS" "$mcpnote"
+        fi
         printf 'AUTO  %s\n' "$(auto_line)"
         printf '      prahy ≥%s%% / vlákno ≥%s%% po %ss → boost · útlum ≤%s%% / ≤%s%% po %ss · min %ss · cooldown %ss\n' \
             "$S_AUTOENT" "$S_AUTOCORE" "$S_AUTOENT_S" "$S_AUTOEXIT" "$S_AUTOEXITCORE" \
@@ -490,6 +511,26 @@ show_ram() {
     echo "Ruční uvolnění:  so ram now        vypnout/zapnout:  so ram off|on"
 }
 
+show_mcp() {
+    load_online
+    if [ "$S_MCP_EN" != "1" ]; then
+        echo "MCP wing: vypnuto  (zapnout: so mcp on)"
+        return
+    fi
+    printf 'MCP wing: ZAPNUTÝ  (politika %s, interval %ss)\n' "$S_MCP_POLICY" "$S_MCP_IVL"
+    printf '  procesů / skupin : %s / %s\n' "$S_MCP_PROCS" "$S_MCP_GROUPS"
+    printf '  osiřelých        : %s\n' "$S_MCP_ORPHANS"
+    printf '  paměť MCP        : %s MB\n' "$S_MCP_RSS"
+    printf '  ukončeno celkem  : %s (uvolněno %s MB)\n' "$S_MCP_KILLED" "$S_MCP_FREED"
+    if [ -n "$S_MCP_LAST" ]; then
+        printf '  naposledy        : %s\n' "$S_MCP_LAST"
+    fi
+    echo
+    echo "Ruční úklid osiřelých: so mcp now      vypnout/zapnout: so mcp off|on"
+    echo "Pozor: politika 'orphans' (výchozí) nechává běžet servery živého enginu;"
+    echo "       'duplicates' navíc ukončuje nečinné duplicity (mcp_policy v configu)."
+}
+
 show_auto() {
     load_online
     if [ "$S_AUTOEN" != "1" ]; then
@@ -547,12 +588,13 @@ _so_complete() {
     local cur prev cmds
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    cmds="status watch why json version menu turbo save toggle profile auto bench hold release top ram log tune reload completion help"
+    cmds="status watch why json version menu turbo save toggle profile auto bench hold release top ram mcp log tune reload completion help"
     case "$prev" in
         profile|hold) COMPREPLY=( $(compgen -W "eco normal performance boost" -- "$cur") ) ;;
         release) COMPREPLY=( $(compgen -W "manual auto steam mc dummynation" -- "$cur") ) ;;
         auto) COMPREPLY=( $(compgen -W "on off status" -- "$cur") ) ;;
         ram) COMPREPLY=( $(compgen -W "now on off status" -- "$cur") ) ;;
+        mcp) COMPREPLY=( $(compgen -W "now on off status" -- "$cur") ) ;;
         tune) COMPREPLY=( $(compgen -W "apply status" -- "$cur") ) ;;
         *) COMPREPLY=( $(compgen -W "$cmds" -- "$cur") ) ;;
     esac
@@ -655,6 +697,14 @@ case "${1:-status}" in
         else
             show_tune
         fi
+        ;;
+    mcp)
+        case "${2:-status}" in
+            now | clean) so_send mcp-now || exit 1; echo ;;
+            on) so_send mcp-on || exit 1; echo ;;
+            off) so_send mcp-off || exit 1; echo ;;
+            *) show_mcp ;;
+        esac
         ;;
     ram)
         case "${2:-status}" in
