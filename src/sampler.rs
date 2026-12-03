@@ -30,6 +30,11 @@ pub struct Metrics {
     pub busy_cores: u8,
     pub freq_mhz: u64,
     pub avg_mhz: u64,
+    /// Hardwarové maximum z `cpuinfo_max_freq` (turbo strop), ne aktuální strop politiky.
+    pub freq_hw_max_mhz: u64,
+    pub freq_hw_min_mhz: u64,
+    /// Strop, který právě drží `scaling_max_freq` (profil ho může snížit).
+    pub freq_limit_mhz: u64,
     pub pkg_w: f64,
     pub pkg_known: bool,
     pub no_turbo: String,
@@ -170,6 +175,9 @@ impl Sampler {
         let mut freq = 0u64;
         let mut fsum = 0u64;
         let mut fn_ = 0u64;
+        let mut hw_max = 0u64;
+        let mut hw_min = u64::MAX;
+        let mut limit = 0u64;
         for p in policy_dirs() {
             let v = read_u64(p.join("scaling_cur_freq"));
             fsum += v;
@@ -177,9 +185,23 @@ impl Sampler {
             if v > freq {
                 freq = v;
             }
+            hw_max = hw_max.max(read_u64(p.join("cpuinfo_max_freq")));
+            let lo = read_u64(p.join("cpuinfo_min_freq"));
+            if lo > 0 && lo < hw_min {
+                hw_min = lo;
+            }
+            limit = limit.max(read_u64(p.join("scaling_max_freq")));
         }
         m.freq_mhz = freq / 1000;
         m.avg_mhz = fsum.checked_div(fn_).map(|v| v / 1000).unwrap_or(0);
+        m.freq_hw_max_mhz = hw_max / 1000;
+        m.freq_hw_min_mhz = if hw_min == u64::MAX { 0 } else { hw_min / 1000 };
+        // Když scaling_max chybí (starší jádro), ber hardwarový strop jako strop.
+        m.freq_limit_mhz = if limit > 0 {
+            limit / 1000
+        } else {
+            m.freq_hw_max_mhz
+        };
 
         // --- příkon balíku (RAPL; démon běží jako root, jinak known=false) ---
         if let Some(cur) = read_file("/sys/class/powercap/intel-rapl:0/energy_uj")

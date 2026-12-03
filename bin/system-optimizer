@@ -116,6 +116,9 @@ print("S_CPU=%s" % q(str(num("cpu", "pct"))))
 print("S_COREPCT=%s" % q(str(num("cpu", "max_core_pct"))))
 print("S_BUSYC=%s" % q(str(int(num("cpu", "busy_cores")))))
 print("S_FREQ=%s" % q(str(num("cpu", "freq_mhz"))))
+print("S_HWMAX=%s" % q(str(num("cpu", "hw_max_mhz"))))
+print("S_HWMIN=%s" % q(str(num("cpu", "hw_min_mhz"))))
+print("S_FLIMIT=%s" % q(str(num("cpu", "limit_mhz"))))
 print("S_AVGFREQ=%s" % q(str(num("cpu", "avg_mhz"))))
 print("S_PKGW=%s" % q(str(num("cpu", "pkg_w"))))
 print("S_PKGOK=%s" % q("1" if v("cpu", "pkg_known") else "0"))
@@ -356,10 +359,18 @@ render() {
     local h="$((S_UPTIME / 3600))" m="$(((S_UPTIME % 3600) / 60))"
     local temp="--"
     [ "$S_TEMPOK" = "1" ] && temp="$(printf '%.0f' "$S_TEMP") C"
-    local freq avgf maxf
+    local freq avgf maxf hwmax flimit capnote=""
     avgf=$(awk -v f="$S_AVGFREQ" 'BEGIN { printf "%.2f", f / 1000 }')
     maxf=$(awk -v f="$S_FREQ" 'BEGIN { printf "%.2f", f / 1000 }')
     [ "$avgf" = "0.00" ] && avgf="$maxf"
+    # "z kolika": hardwarový strop (cpuinfo_max_freq, tj. včetně turba)
+    hwmax=$(awk -v f="${S_HWMAX:-0}" 'BEGIN { printf "%.2f", f / 1000 }')
+    [ "$hwmax" = "0.00" ] && hwmax="$maxf"
+    flimit=$(awk -v f="${S_FLIMIT:-0}" 'BEGIN { printf "%.2f", f / 1000 }')
+    # když profil strop snížil, ukážeme to, aby nebylo matoucí, proč nejde naplno
+    if [ "$S_FLIMIT" != "0" ] && [ "$S_FLIMIT" != "$S_HWMAX" ]; then
+        capnote=" (strop $flimit)"
+    fi
     local mode="$S_PROF" color
     case "$S_PROF" in
         performance) mode="TURBO" ;;
@@ -387,11 +398,11 @@ render() {
                 "$S_GPUTEMP" "$S_GPUPOWER" "$S_GPULIMIT"
         fi
         printf '\n'
-        printf 'CPU   %s%s%s %3s%%  %s/%s GHz  %s%s%s%s  gov:%s\n' \
+        printf 'CPU   %s%s%s %3s%%  %s/%s GHz%s  %s%s%s%s  gov:%s\n' \
             "$(pctcolor "$S_CPU")" "$(bar "$S_CPU")" "$R" "$S_CPU" \
-            "$avgf" "$maxf" "$(tempcolor "$S_TEMP")" "$temp" "$R" "$pkg" "$S_GOV"
-        printf '      jádro %s%% · %s/%s zatíženo · %s · max %s%%\n' \
-            "$S_COREPCT" "$S_BUSYC" "$(nproc)" "$tb" "${S_MAXPCT:-?}"
+            "$maxf" "$hwmax" "$capnote" "$(tempcolor "$S_TEMP")" "$temp" "$R" "$pkg" "$S_GOV"
+        printf '      jádro %s%% · %s/%s zatíženo · průměr %s GHz · %s · max %s%%\n' \
+            "$S_COREPCT" "$S_BUSYC" "$(nproc)" "$avgf" "$tb" "${S_MAXPCT:-?}"
         printf 'MEM   %s%s%s %3s%%  %s/%s MB · volných %s MB\n' \
             "$(pctcolor "$S_MEMPC")" "$(bar "$S_MEMPC")" "$R" "$S_MEMPC" \
             "$used" "$S_MEMTOT" "$S_MEMAV"
@@ -853,7 +864,7 @@ case "${1:-status}" in
     why) show_why ;;
     json | raw) show_json ;;
     version | -V | --version)
-        printf 'CLI 4.5.2\n'
+        printf 'CLI 4.5.3\n'
         system-optimizerd --version 2>/dev/null || echo "démon: nenainstalován"
         ;;
     completion) show_completion ;;

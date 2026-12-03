@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers
 follow [Semantic Versioning](https://semver.org/).
 
+## [4.5.3] — 2026-12-03
+
+### Added
+
+- `so status` shows the CPU frequency as **current / hardware maximum**
+  (`0.65/3.60 GHz`) instead of average/current, which read like a 0.8 GHz cap.
+  When the active profile lowers `scaling_max_freq`, the reduced ceiling is
+  printed next to it (`(strop 2.30)`), so a deliberate limit is not mistaken for
+  the CPU's capability.
+- `status.json.cpu` gains `hw_max_mhz`, `hw_min_mhz` and `limit_mhz`
+  (`cpuinfo_max_freq` / `cpuinfo_min_freq` / `scaling_max_freq`).
+
+---
+
 ## [4.5.2] — 2026-12-03
 
 ### Fixed

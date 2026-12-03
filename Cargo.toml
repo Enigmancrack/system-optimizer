@@ -1,6 +1,6 @@
 [package]
 name = "system-optimizer"
-version = "4.5.2"
+version = "4.5.3"
 edition = "2021"
 description = "Hardware-aware CPU/RAM profile manager for games and heavy workloads"
 license = "MIT"

@@ -314,12 +314,15 @@ impl Daemon {
             }
         ));
         o.push_str(&format!(
-            "\"cpu\": {{\"pct\": {}, \"max_core_pct\": {}, \"busy_cores\": {}, \"freq_mhz\": {}, \"avg_mhz\": {}, \"governor\": \"{}\", \"epp\": \"{}\", \"temp_c\": {}, \"temp_known\": {}, \"pkg_w\": {}, \"pkg_known\": {}, \"no_turbo\": \"{}\", \"max_perf_pct\": \"{}\"}},\n",
+            "\"cpu\": {{\"pct\": {}, \"max_core_pct\": {}, \"busy_cores\": {}, \"freq_mhz\": {}, \"avg_mhz\": {}, \"hw_max_mhz\": {}, \"hw_min_mhz\": {}, \"limit_mhz\": {}, \"governor\": \"{}\", \"epp\": \"{}\", \"temp_c\": {}, \"temp_known\": {}, \"pkg_w\": {}, \"pkg_known\": {}, \"no_turbo\": \"{}\", \"max_perf_pct\": \"{}\"}},\n",
             f1(m.cpu_pct),
             f1(m.max_core_pct),
             m.busy_cores,
             m.freq_mhz,
             m.avg_mhz,
+            m.freq_hw_max_mhz,
+            m.freq_hw_min_mhz,
+            m.freq_limit_mhz,
             esc(&m.gov),
             esc(&m.epp),
             f1(m.temp_c),
