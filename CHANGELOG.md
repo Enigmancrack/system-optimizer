@@ -4,6 +4,43 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers
 follow [Semantic Versioning](https://semver.org/).
 
+## [4.5.0] — 2026-12-03
+
+### Added
+
+- **LSP wing** (`src/lsp.rs`, `[lsp]`, `so lsp [now|on|off]`): language servers
+  (rust-analyzer, clangd, basedpyright, tsserver, gopls, …) grouped by server
+  type **and project** (`/proc/<pid>/cwd`), RSS per project in `so lsp` and
+  `status.json.lsp`.
+  - `policy = orphans` (default): terminates only servers whose ancestor chain
+    no longer contains a live editor/agent (`opencode`, `code`, `zed`, `nvim`,
+    `idea`, …). A wrapper and its child are one server.
+  - `policy = duplicates`: additionally trims idle extras above
+    `keep_per_project`, using CPU delta since the previous scan.
+  - The wing activates itself only when servers are detected; with none running
+    it reports `processes: 0` and does nothing.
+- **Obsidian wing** (`src/obsidian.rs`, `[obsidian]`, `so obsidian
+  [on|off|now|restore]`): lowers the nice value (+10 default) of Obsidian while
+  it is in the background and idle, restores it on focus or activity. No kill,
+  no working-set trim — an Electron renderer that must be re-read from disk
+  stutters. Foreground detection through `xdotool`/`xprop`
+  (`_NET_ACTIVE_WINDOW`), CPU-delta fallback; without any focus information the
+  wing does nothing instead of guessing. Priorities are restored on
+  `obsidian off`, `obsidian restore` and daemon stop.
+  - Activates itself only when Obsidian is running; `detected: false` otherwise.
+- `so status` shows an `LSP` line when servers run and an `OBS` line when
+  Obsidian is detected; the menu gained `p` (LSP) and `o` (Obsidian).
+- 15 new unit tests (50 total): orphan/duplicate planning per project, project
+  grouping, wrapper dedupe, idle detection for both wings, restore paths.
+
+### Changed
+
+- `mcp.rs` process helpers (`stat_fields`, `rss_kb`, `cmdline`, `ancestors`)
+  are `pub(crate)` and shared by the new wings instead of duplicated.
+- Config parser accepts `[lsp]` and `[obsidian]`; unknown keys stay ignored.
+
+---
+
 ## [4.4.0] — 2026-12-03
 
 ### Added

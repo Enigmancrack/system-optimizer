@@ -1,5 +1,6 @@
 //! Načtení a validace konfigurace (/etc/system-optimizer/config.conf).
-//! Formát: sekce [general] / [baseline] / [watch], řádky `key = value`, komentáře #.
+//! Formát: sekce [general] / [baseline] / [watch] / [ram] / [gpu] / [lsp] / [obsidian] / [mcp],
+//! řádky `key = value`, komentáře #.
 //! Vadné řádky se přeskočí s varováním — démon nikdy nespadne kvůli configu.
 
 use std::fs;
@@ -63,6 +64,25 @@ pub struct Config {
     pub gpu_nvidia_power_limit_w: u64,
     /// NVIDIA clock lock "min,max" v MHz, prázdné = nezasahovat.
     pub gpu_nvidia_clock_lock: String,
+    // ── LSP wing ─────────────────────────────────────────────────────────────
+    pub lsp_enabled: bool,
+    /// `orphans` (výchozí) nebo `duplicates`.
+    pub lsp_policy: String,
+    pub lsp_interval_s: u64,
+    pub lsp_keep_per_project: usize,
+    pub lsp_idle_ticks_max: u64,
+    pub lsp_pause_in_performance: bool,
+    pub lsp_patterns: Vec<String>,
+    /// Editory/agenti, jejichž potomci jsou "vlastněné" servery.
+    pub lsp_owners: Vec<String>,
+    // ── Obsidian wing ────────────────────────────────────────────────────────
+    pub obsidian_enabled: bool,
+    pub obsidian_interval_s: u64,
+    /// Cílový nice pro Obsidian na pozadí.
+    pub obsidian_nice: i32,
+    pub obsidian_idle_ticks_max: u64,
+    pub obsidian_idle_scans: u32,
+    pub obsidian_pattern: String,
     // ── MCP wing ─────────────────────────────────────────────────────────────
     pub mcp_enabled: bool,
     /// `orphans` (default, safe) or `duplicates` (opt-in, also trims idle extras).
@@ -200,6 +220,64 @@ impl Config {
             gpu_control: true,
             gpu_nvidia_power_limit_w: 0,
             gpu_nvidia_clock_lock: String::new(),
+            lsp_enabled: true,
+            lsp_policy: "orphans".to_string(),
+            lsp_interval_s: 60,
+            lsp_keep_per_project: 1,
+            lsp_idle_ticks_max: 100,
+            lsp_pause_in_performance: false,
+            lsp_patterns: vec![
+                "rust-analyzer".to_string(),
+                "basedpyright".to_string(),
+                "pyright-langserver".to_string(),
+                "clangd".to_string(),
+                "typescript-language-server".to_string(),
+                "tsserver".to_string(),
+                "gopls".to_string(),
+                "lua-language-server".to_string(),
+                "bash-language-server".to_string(),
+                "yaml-language-server".to_string(),
+                "vscode-json-language-server".to_string(),
+                "vscode-css-language-server".to_string(),
+                "vscode-html-language-server".to_string(),
+                "vue-language-server".to_string(),
+                "intelephense".to_string(),
+                "jdtls".to_string(),
+                "kotlin-language-server".to_string(),
+                "omnisharp".to_string(),
+                "solargraph".to_string(),
+                "ruby-lsp".to_string(),
+                "taplo".to_string(),
+                "marksman".to_string(),
+                "docker-langserver".to_string(),
+                "sourcekit-lsp".to_string(),
+                "ccls".to_string(),
+            ],
+            lsp_owners: vec![
+                "opencode".to_string(),
+                "code-insiders".to_string(),
+                "codium".to_string(),
+                "cursor".to_string(),
+                "zed".to_string(),
+                "nvim".to_string(),
+                "emacs".to_string(),
+                "helix".to_string(),
+                "pycharm".to_string(),
+                "idea".to_string(),
+                "webstorm".to_string(),
+                "goland".to_string(),
+                "clion".to_string(),
+                "kiro".to_string(),
+                "antigravity".to_string(),
+                "sublime_text".to_string(),
+                "/code".to_string(),
+            ],
+            obsidian_enabled: true,
+            obsidian_interval_s: 10,
+            obsidian_nice: 10,
+            obsidian_idle_ticks_max: 100,
+            obsidian_idle_scans: 2,
+            obsidian_pattern: "obsidian".to_string(),
             mcp_enabled: true,
             mcp_policy: "orphans".to_string(),
             mcp_interval_s: 120,
@@ -348,6 +426,84 @@ impl Config {
                                 .min(1000)
                         }
                         "nvidia_clock_lock" => c.gpu_nvidia_clock_lock = val.to_string(),
+                        _ => {}
+                    },
+                    "lsp" => match key {
+                        "enabled" => c.lsp_enabled = parse_bool(val, c.lsp_enabled),
+                        "policy" => {
+                            let v = val.trim().to_lowercase();
+                            if v == "orphans" || v == "duplicates" {
+                                c.lsp_policy = v;
+                            }
+                        }
+                        "interval_s" => {
+                            c.lsp_interval_s = val
+                                .parse::<u64>()
+                                .unwrap_or(c.lsp_interval_s)
+                                .clamp(5, 86400)
+                        }
+                        "keep_per_project" => {
+                            c.lsp_keep_per_project = val
+                                .parse::<usize>()
+                                .unwrap_or(c.lsp_keep_per_project)
+                                .clamp(1, 16)
+                        }
+                        "idle_ticks_max" => {
+                            c.lsp_idle_ticks_max = val
+                                .parse::<u64>()
+                                .unwrap_or(c.lsp_idle_ticks_max)
+                                .clamp(10, 100_000)
+                        }
+                        "pause_in_performance" => {
+                            c.lsp_pause_in_performance = parse_bool(val, c.lsp_pause_in_performance)
+                        }
+                        "patterns" => {
+                            let list: Vec<String> = val
+                                .split(',')
+                                .map(|s| s.trim().to_lowercase())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if !list.is_empty() {
+                                c.lsp_patterns = list;
+                            }
+                        }
+                        "owners" => {
+                            let list: Vec<String> = val
+                                .split(',')
+                                .map(|s| s.trim().to_lowercase())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if !list.is_empty() {
+                                c.lsp_owners = list;
+                            }
+                        }
+                        _ => {}
+                    },
+                    "obsidian" => match key {
+                        "enabled" => c.obsidian_enabled = parse_bool(val, c.obsidian_enabled),
+                        "interval_s" => {
+                            c.obsidian_interval_s = val
+                                .parse::<u64>()
+                                .unwrap_or(c.obsidian_interval_s)
+                                .clamp(5, 3600)
+                        }
+                        "nice" => {
+                            c.obsidian_nice =
+                                val.parse::<i32>().unwrap_or(c.obsidian_nice).clamp(1, 19)
+                        }
+                        "idle_ticks_max" => {
+                            c.obsidian_idle_ticks_max = val
+                                .parse::<u64>()
+                                .unwrap_or(c.obsidian_idle_ticks_max)
+                                .clamp(10, 100_000)
+                        }
+                        "idle_scans" => {
+                            c.obsidian_idle_scans = val
+                                .parse::<u32>()
+                                .unwrap_or(c.obsidian_idle_scans)
+                                .clamp(1, 30)
+                        }
+                        "pattern" => c.obsidian_pattern = val.to_string(),
                         _ => {}
                     },
                     "mcp" => match key {

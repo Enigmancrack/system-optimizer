@@ -22,6 +22,8 @@ notebook na baterii dostane jiný plán místo zápisů do sysfs, které tiše s
 | snapshot/restore | každá zapsaná hodnota se pamatuje a vrátí | — |
 | hardwarový profil | `detect --json` pro skripty, `detect` pro člověka | — |
 | MCP wing | hlídá MCP servery spuštěné agenty a ukončuje ty, které už nikdo nevlastní (`so mcp`, viz [docs/MCP-WING.md](docs/MCP-WING.md)) | procfs |
+| LSP wing | jazykové servery po projektech (rust-analyzer, clangd, tsserver…), RAM per projekt, uklízí osiřelé a nečinné duplicity (`so lsp`) | procfs |
+| Obsidian wing | Obsidianu sníží prioritu, když je na pozadí, a vrátí ji při návratu; jen reporting, nikdy nezabíjí ani netrimuje (`so obsidian`) | procfs, X11 pro fokus |
 
 ## Rychlý start (Linux)
 
@@ -62,7 +64,7 @@ ne předpokládá — matice ověření v [docs/WINDOWS-OMEN.md](docs/WINDOWS-OM
 
 ## Ověření
 
-`cargo test` → 35 testů, `cargo build --release` projde, `detect --json` vrátí
+`cargo test` → 50 testů, `cargo build --release` projde, `detect --json` vrátí
 platný JSON.
 
 ## Licence

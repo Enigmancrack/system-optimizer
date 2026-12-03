@@ -56,6 +56,8 @@ disk, and whether `gamemoderun`/`thermald` are installed. Every fact is also in
 | snapshot/restore | every written value is remembered and restored on stop | — |
 | hardware profile | `detect --json` for scripts, `detect` for humans | — |
 | MCP wing | reports agent-spawned MCP servers and terminates the ones nothing owns (`so mcp`, see [docs/MCP-WING.md](docs/MCP-WING.md)) | procfs |
+| LSP wing | language servers per project (rust-analyzer, clangd, tsserver, …), RSS per project, reaps orphans and idle duplicates (`so lsp`) | procfs |
+| Obsidian wing | lowers Obsidian's priority while it is in the background, restores it on focus; reporting only, never kills or trims (`so obsidian`) | procfs, X11 for focus |
 
 ## Install
 
@@ -123,7 +125,7 @@ file that does not exist. See `docs/COMPATIBILITY.md`.
 ## Verification
 
 ```
-cargo test           35 passed
+cargo test           50 passed
 cargo build --release   ok
 system-optimizerd detect --json   valid JSON on this machine
 ```

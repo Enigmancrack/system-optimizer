@@ -82,7 +82,7 @@ pub fn init(_cfg: &Config) -> McpState {
 /// `(ppid, starttime, utime + stime)` from `/proc/<pid>/stat`.
 ///
 /// `comm` may contain spaces and parentheses, so parsing starts after the last `)`.
-fn stat_fields(pid: i32) -> Option<(i32, u64, u64)> {
+pub(crate) fn stat_fields(pid: i32) -> Option<(i32, u64, u64)> {
     let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let close = raw.rfind(')')?;
     let rest: Vec<&str> = raw[close + 1..].split_whitespace().collect();
@@ -94,7 +94,7 @@ fn stat_fields(pid: i32) -> Option<(i32, u64, u64)> {
     Some((ppid, starttime, utime + stime))
 }
 
-fn rss_kb(pid: i32) -> u64 {
+pub(crate) fn rss_kb(pid: i32) -> u64 {
     let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/status")) else {
         return 0;
     };
@@ -105,7 +105,7 @@ fn rss_kb(pid: i32) -> u64 {
         .unwrap_or(0)
 }
 
-fn cmdline(pid: i32) -> Option<String> {
+pub(crate) fn cmdline(pid: i32) -> Option<String> {
     let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     if raw.is_empty() {
         return None;
@@ -123,7 +123,7 @@ fn cmdline(pid: i32) -> Option<String> {
 /// MCP servers are spawned through wrappers (`npx` → `sh` → `node`), so the
 /// immediate parent is not the engine. Ownership is checked against the whole chain,
 /// otherwise a live server would look orphaned and get killed.
-fn ancestors(pid: i32) -> Vec<i32> {
+pub(crate) fn ancestors(pid: i32) -> Vec<i32> {
     let mut out = Vec::new();
     let mut cur = pid;
     for _ in 0..12 {

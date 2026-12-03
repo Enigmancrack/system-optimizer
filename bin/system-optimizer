@@ -42,6 +42,8 @@ DIAGNOSTIKA
   so log [n]            poslední akce démona (15)
   so ram [now|on|off]   RAM optimizer: stav / uvolnit hned / zapnout / vypnout
   so mcp [now|on|off]   MCP wing: stav / uklidit osiřelé servery / zapnout / vypnout
+  so lsp [now|on|off]   LSP wing: jazykové servery po projektech / uklidit osiřelé
+  so obsidian [on|off|now|restore]  Obsidian: priorita na pozadí + reporting
   so tune [apply]       baseline sysctl: stav / obnovit hned
   so reload             znovu načíst konfiguraci démona
   so completion         bash doplňování (eval "$(so completion)")
@@ -185,6 +187,30 @@ print("S_MCP_KILLED=%s" % q(str(mp.get("killed_total") or 0)))
 print("S_MCP_FREED=%s" % q(str(mp.get("freed_mb_total") or 0)))
 print("S_MCP_LAST=%s" % q(str(mp.get("last_reason") or "")))
 print("S_MCP_IVL=%s" % q(str(mp.get("interval_s") or 0)))
+lp = v("lsp") or {}
+print("S_LSP_EN=%s" % q("1" if lp.get("enabled") else "0"))
+print("S_LSP_POLICY=%s" % q(str(lp.get("policy") or "-")))
+print("S_LSP_PROCS=%s" % q(str(lp.get("processes") or 0)))
+print("S_LSP_GROUPS=%s" % q(str(lp.get("groups") or 0)))
+print("S_LSP_ORPHANS=%s" % q(str(lp.get("orphans") or 0)))
+print("S_LSP_RSS=%s" % q(str(lp.get("rss_mb") or 0)))
+print("S_LSP_RUNS=%s" % q(str(lp.get("runs") or 0)))
+print("S_LSP_KILLED=%s" % q(str(lp.get("killed_total") or 0)))
+print("S_LSP_FREED=%s" % q(str(lp.get("freed_mb_total") or 0)))
+print("S_LSP_LAST=%s" % q(str(lp.get("last_reason") or "")))
+print("S_LSP_IVL=%s" % q(str(lp.get("interval_s") or 0)))
+print("S_LSP_PROJECTS=%s" % q("\n".join("%s\t%s\t%s" % (p[0], p[1], p[2]) for p in (lp.get("projects") or []))))
+ob = v("obsidian") or {}
+print("S_OBS_EN=%s" % q("1" if ob.get("enabled") else "0"))
+print("S_OBS_DET=%s" % q("1" if ob.get("detected") else "0"))
+print("S_OBS_PROCS=%s" % q(str(ob.get("processes") or 0)))
+print("S_OBS_RSS=%s" % q(str(ob.get("rss_mb") or 0)))
+print("S_OBS_BG=%s" % q("1" if ob.get("background") else "0"))
+print("S_OBS_NICE=%s" % q(str(ob.get("nice") or 0)))
+print("S_OBS_ADJ=%s" % q(str(ob.get("adjusted") or 0)))
+print("S_OBS_RUNS=%s" % q(str(ob.get("runs") or 0)))
+print("S_OBS_LAST=%s" % q(str(ob.get("last_action") or "")))
+print("S_OBS_TARGET=%s" % q(str(ob.get("target_nice") or 0)))
 print("S_RAM_AVAIL=%s" % q(str(rm.get("avail_mb") or 0)))
 print("S_RAM_PCT=%s" % q(str(rm.get("avail_pct") or 0)))
 print("S_RAM_RECLAIM=%s" % q(str(rm.get("reclaimable_mb") or 0)))
@@ -388,6 +414,16 @@ render() {
             fi
             printf 'MCP   %s procesů / %s skupin · %s osiřelých · %s MB%s\n' \
                 "$S_MCP_PROCS" "$S_MCP_GROUPS" "$S_MCP_ORPHANS" "$S_MCP_RSS" "$mcpnote"
+            if [ "$S_LSP_PROCS" != "0" ]; then
+                printf 'LSP   %s serverů / %s projektů · %s MB%s\n' \
+                    "$S_LSP_PROCS" "$S_LSP_GROUPS" "$S_LSP_RSS" \
+                    "$([ "$S_LSP_ORPHANS" != "0" ] && echo " · $S_LSP_ORPHANS osiřelých")"
+            fi
+            if [ "$S_OBS_DET" = "1" ]; then
+                printf 'OBS   %s procesů · %s MB%s\n' \
+                    "$S_OBS_PROCS" "$S_OBS_RSS" \
+                    "$([ "$S_OBS_ADJ" != "0" ] && echo " · pozadí nice $S_OBS_TARGET ($S_OBS_ADJ)")"
+            fi
         fi
         printf 'AUTO  %s\n' "$(auto_line)"
         printf '      prahy ≥%s%% / vlákno ≥%s%% po %ss → boost · útlum ≤%s%% / ≤%s%% po %ss · min %ss · cooldown %ss\n' \
@@ -450,8 +486,8 @@ menu() {
         [ "$S_AUTOEN" = "1" ] && autokey="vypnout"
         printf '  %s[t]%s TURBO  %s[s]%s SAVE  %s[n]%s NORMAL  %s[a]%s auto profil  %s[x]%s auto %s\n' \
             "$B" "$R" "$B" "$R" "$B" "$R" "$B" "$R" "$B" "$R" "$autokey"
-        printf '  %s[b]%s bench 5s  %s[m]%s RAM now  %s[r]%s reload  %s[l]%s log  %s[q]%s konec\n' \
-            "$B" "$R" "$B" "$R" "$B" "$R" "$B" "$R" "$B" "$R"
+        printf '  %s[b]%s bench 5s  %s[m]%s RAM now  %s[p]%s LSP  %s[o]%s Obsidian  %s[r]%s reload  %s[l]%s log  %s[q]%s konec\n' \
+            "$B" "$R" "$B" "$R" "$B" "$R" "$B" "$R" "$B" "$R" "$B" "$R" "$B" "$R"
         printf '  %s(obnova každou 1 s · klávesa přepne okamžitě)%s\n' "$D" "$R"
         key=""
         read -t 1 -n 1 -s key
@@ -474,6 +510,18 @@ menu() {
                 read -n 1 -s
                 ;;
             m | M) so_send ram-now >/dev/null 2>&1 ;;
+            p | P)
+                printf '\033[H\033[2J'
+                show_lsp
+                printf '\n%s[stiskni klávesu]%s' "$D" "$R"
+                read -n 1 -s
+                ;;
+            o | O)
+                printf '\033[H\033[2J'
+                show_obsidian
+                printf '\n%s[stiskni klávesu]%s' "$D" "$R"
+                read -n 1 -s
+                ;;
             r | R) so_send reload >/dev/null 2>&1 ;;
             l | L)
                 printf '\033[H\033[2J'
@@ -549,6 +597,57 @@ show_mcp() {
     echo "       'duplicates' navíc ukončuje nečinné duplicity (mcp_policy v configu)."
 }
 
+show_lsp() {
+    load_online
+    if [ "$S_LSP_EN" != "1" ]; then
+        echo "LSP wing: vypnutý  (zapnout: so lsp on)"
+        return
+    fi
+    if [ "$S_LSP_PROCS" = "0" ]; then
+        printf 'LSP wing: ZAPNUTÝ, žádný jazykový server neběží\n'
+        printf '  politika        : %s, interval %ss\n' "$S_LSP_POLICY" "$S_LSP_IVL"
+        printf '  úklidů celkem  : %s (uvolněno %s MB)\n' "$S_LSP_RUNS" "$S_LSP_FREED"
+        return
+    fi
+    printf 'LSP wing: ZAPNUTÝ  (politika %s, interval %ss)\n' "$S_LSP_POLICY" "$S_LSP_IVL"
+    printf '  servery / projekty: %s / %s\n' "$S_LSP_PROCS" "$S_LSP_GROUPS"
+    printf '  paměť LSP        : %s MB\n' "$S_LSP_RSS"
+    [ "$S_LSP_ORPHANS" != "0" ] && printf '  osiřelých        : %s\n' "$S_LSP_ORPHANS"
+    printf '  úklidů celkem  : %s (ukončeno %s, uvolněno %s MB)\n' "$S_LSP_RUNS" "$S_LSP_KILLED" "$S_LSP_FREED"
+    if [ -n "$S_LSP_PROJECTS" ]; then
+        echo
+        echo "Projekty:"
+        while IFS=$'\t' read -r name n mb; do
+            [ -n "$name" ] && printf '  %-28s %s×  %s MB\n' "$name" "$n" "$mb"
+        done <<< "$S_LSP_PROJECTS"
+    fi
+    [ -n "$S_LSP_LAST" ] && { echo; printf 'naposledy: %s\n' "$S_LSP_LAST"; }
+    echo
+    echo "Ruční úklid:  so lsp now        vypnout/zapnout:  so lsp off|on"
+}
+
+show_obsidian() {
+    load_online
+    if [ "$S_OBS_EN" != "1" ]; then
+        echo "Obsidian wing: vypnutý  (zapnout: so obsidian on)"
+        return
+    fi
+    if [ "$S_OBS_DET" != "1" ]; then
+        printf 'Obsidian wing: ZAPNUTÝ, Obsidian neběží (nic se neděje)\n'
+        printf '  cíl na pozadí   : nice %s\n' "$S_OBS_TARGET"
+        return
+    fi
+    printf 'Obsidian wing: AKTIVNÍ\n'
+    printf '  procesů         : %s\n' "$S_OBS_PROCS"
+    printf '  paměť           : %s MB\n' "$S_OBS_RSS"
+    printf '  stav            : %s\n' "$([ "$S_OBS_BG" = "1" ] && echo "na pozadí" || echo "v popředí / pracuje")"
+    printf '  nice            : %s (cíl na pozadí %s)\n' "$S_OBS_NICE" "$S_OBS_TARGET"
+    printf '  upraveno procesů: %s\n' "$S_OBS_ADJ"
+    [ -n "$S_OBS_LAST" ] && printf '  naposledy       : %s\n' "$S_OBS_LAST"
+    echo
+    echo "Vrátit prioritu: so obsidian restore   vypnout/zapnout: so obsidian off|on"
+}
+
 show_auto() {
     load_online
     if [ "$S_AUTOEN" != "1" ]; then
@@ -606,12 +705,14 @@ _so_complete() {
     local cur prev cmds
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    cmds="status watch why json version menu turbo save toggle profile auto bench hold release top ram mcp log tune reload completion help"
+    cmds="status watch why json version menu turbo save toggle profile auto bench hold release top ram mcp lsp obsidian log tune reload completion help"
     case "$prev" in
         profile|hold) COMPREPLY=( $(compgen -W "eco normal performance boost" -- "$cur") ) ;;
         release) COMPREPLY=( $(compgen -W "manual auto steam mc dummynation" -- "$cur") ) ;;
         auto) COMPREPLY=( $(compgen -W "on off status" -- "$cur") ) ;;
         ram) COMPREPLY=( $(compgen -W "now on off status" -- "$cur") ) ;;
+        lsp) COMPREPLY=( $(compgen -W "now on off status" -- "$cur") ) ;;
+        obsidian | obs) COMPREPLY=( $(compgen -W "on off now restore status" -- "$cur") ) ;;
         mcp) COMPREPLY=( $(compgen -W "now on off status" -- "$cur") ) ;;
         tune) COMPREPLY=( $(compgen -W "apply status" -- "$cur") ) ;;
         *) COMPREPLY=( $(compgen -W "$cmds" -- "$cur") ) ;;
@@ -724,6 +825,23 @@ case "${1:-status}" in
             *) show_mcp ;;
         esac
         ;;
+    lsp)
+        case "${2:-status}" in
+            now | clean) so_send lsp-now || exit 1; echo ;;
+            on) so_send lsp-on || exit 1; echo ;;
+            off) so_send lsp-off || exit 1; echo ;;
+            *) show_lsp ;;
+        esac
+        ;;
+    obsidian | obs)
+        case "${2:-status}" in
+            on) so_send obsidian-on || exit 1; echo ;;
+            off) so_send obsidian-off || exit 1; echo ;;
+            restore) so_send obsidian-restore || exit 1; echo ;;
+            now) so_send obsidian-now || exit 1; echo ;;
+            *) show_obsidian ;;
+        esac
+        ;;
     ram)
         case "${2:-status}" in
             now | free | clean) so_send ram-now || exit 1; echo ;;
@@ -735,7 +853,7 @@ case "${1:-status}" in
     why) show_why ;;
     json | raw) show_json ;;
     version | -V | --version)
-        printf 'CLI 4.2\n'
+        printf 'CLI 4.5\n'
         system-optimizerd --version 2>/dev/null || echo "démon: nenainstalován"
         ;;
     completion) show_completion ;;

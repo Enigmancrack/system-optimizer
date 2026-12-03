@@ -115,6 +115,63 @@ impl Daemon {
                 }
                 format!("OK mcp killed={killed} freed_mb={freed}")
             }
+            "lsp-on" => {
+                self.cfg.lsp_enabled = true;
+                self.lsp_state.last_run_ts = 0;
+                self.lsp_announced = false;
+                self.log("LSP wing: zapnuto");
+                "OK lsp-on".to_string()
+            }
+            "lsp-off" => {
+                self.cfg.lsp_enabled = false;
+                self.log("LSP wing: vypnuto");
+                "OK lsp-off".to_string()
+            }
+            "lsp-now" => {
+                let now = now_epoch();
+                let (killed, freed, _detail) =
+                    crate::lsp::enforce(&self.cfg, &mut self.lsp_state, now);
+                self.lsp_state.last_run_ts = now;
+                if killed > 0 {
+                    self.log(&format!(
+                        "LSP wing: ručně ukončeno {killed} serverů (~{freed} MB)"
+                    ));
+                } else {
+                    self.log("LSP wing: nic k ukončení (žádní osiřelí)");
+                }
+                format!("OK lsp killed={killed} freed_mb={freed}")
+            }
+            "obsidian-on" => {
+                self.cfg.obsidian_enabled = true;
+                self.obsidian_state.last_run_ts = 0;
+                self.obsidian_announced = false;
+                self.log("Obsidian wing: zapnuto");
+                "OK obsidian-on".to_string()
+            }
+            "obsidian-off" => {
+                self.cfg.obsidian_enabled = false;
+                let n = crate::obsidian::restore_all(&mut self.obsidian_state);
+                self.log(&format!(
+                    "Obsidian wing: vypnuto, priorita vrácena {n} procesům"
+                ));
+                format!("OK obsidian-off restored={n}")
+            }
+            "obsidian-restore" => {
+                let n = crate::obsidian::restore_all(&mut self.obsidian_state);
+                self.log(&format!("Obsidian wing: vrácena priorita {n} procesům"));
+                format!("OK obsidian-restore restored={n}")
+            }
+            "obsidian-now" => {
+                let now = now_epoch();
+                let fg = crate::obsidian::foreground_pid();
+                let n = crate::obsidian::enforce(&self.cfg, &mut self.obsidian_state, now, fg);
+                self.obsidian_state.last_run_ts = now;
+                self.log(&format!(
+                    "Obsidian wing: ručně, {} změn ({})",
+                    n, self.obsidian_state.last_action
+                ));
+                format!("OK obsidian changed={n}")
+            }
             "ram-now" => {
                 let (ok, detail, freed) = crate::ram::force(&self.cfg);
                 let now = now_epoch();
@@ -370,6 +427,14 @@ impl Daemon {
         o.push_str(&format!(
             "\"mcp\": {},\n",
             crate::mcp::status_json(&self.cfg, &self.mcp_state, &self.effective)
+        ));
+        o.push_str(&format!(
+            "\"lsp\": {},\n",
+            crate::lsp::status_json(&self.cfg, &self.lsp_state, &self.effective)
+        ));
+        o.push_str(&format!(
+            "\"obsidian\": {},\n",
+            crate::obsidian::status_json(&self.cfg, &self.obsidian_state)
         ));
         let acts: Vec<String> = self
             .actions

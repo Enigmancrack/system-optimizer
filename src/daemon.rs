@@ -56,6 +56,10 @@ pub struct Daemon {
     pub(crate) cfg_path: PathBuf,
     pub(crate) snapshot: Snapshot,
     pub(crate) gpu_snapshot: crate::gpu::GpuSnapshot,
+    pub(crate) lsp_state: crate::lsp::LspState,
+    pub(crate) obsidian_state: crate::obsidian::ObsidianState,
+    pub(crate) lsp_announced: bool,
+    pub(crate) obsidian_announced: bool,
     pub(crate) manual: Option<String>,
     pub(crate) holds: BTreeMap<String, Hold>,
     pub(crate) effective: String,
@@ -130,10 +134,14 @@ impl Daemon {
         Ok(Daemon {
             ram_state: crate::ram::init(&cfg),
             mcp_state: crate::mcp::init(&cfg),
+            lsp_state: crate::lsp::init(&cfg),
+            obsidian_state: crate::obsidian::init(&cfg),
             cfg,
             cfg_path,
             snapshot: Snapshot::default(),
             gpu_snapshot: crate::gpu::GpuSnapshot::default(),
+            lsp_announced: false,
+            obsidian_announced: false,
             manual: None,
             holds: BTreeMap::new(),
             effective: String::new(),
@@ -252,6 +260,8 @@ impl Daemon {
         }
         self.maybe_ram();
         self.maybe_mcp();
+        self.maybe_lsp();
+        self.maybe_obsidian();
         self.write_status();
     }
 
@@ -268,6 +278,80 @@ impl Daemon {
             self.log(&format!(
                 "MCP wing: ukončeno {killed} osiřelých/duplicitních serverů ({detail}), ~{freed} MB"
             ));
+        }
+    }
+
+    /// LSP wing: jazykové servery po projektech, úklid jen osiřelých/duplicit.
+    /// Wing se aktivuje sám — když žádný server neběží, jen se nic neděje.
+    fn maybe_lsp(&mut self) {
+        let now = now_epoch();
+        if !crate::lsp::should_run(&self.cfg, &self.lsp_state, now, &self.effective) {
+            return;
+        }
+        let (killed, freed, detail) = crate::lsp::enforce(&self.cfg, &mut self.lsp_state, now);
+        self.lsp_state.last_run_ts = now;
+        if killed > 0 {
+            self.log(&format!(
+                "LSP wing: ukončeno {killed} osiřelých/duplicitních serverů ({detail}), ~{freed} MB"
+            ));
+        }
+        if self.lsp_state.processes > 0 {
+            if !self.lsp_announced {
+                self.lsp_announced = true;
+                let projects: Vec<String> = self
+                    .lsp_state
+                    .top_projects
+                    .iter()
+                    .take(3)
+                    .map(|(n, c, mb)| format!("{n} ({c}×, {mb} MB)"))
+                    .collect();
+                self.log(&format!(
+                    "LSP wing: {} serverů / {} projektů, {} MB{}",
+                    self.lsp_state.processes,
+                    self.lsp_state.groups,
+                    self.lsp_state.rss_mb,
+                    if projects.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {}", projects.join(", "))
+                    }
+                ));
+            }
+        } else {
+            self.lsp_announced = false;
+        }
+    }
+
+    /// Obsidian wing: priorita na pozadí + restore, žádné zabíjení ani trim.
+    /// Aktivuje se jen když Obsidian skutečně běží.
+    fn maybe_obsidian(&mut self) {
+        let now = now_epoch();
+        if !crate::obsidian::should_run(&self.cfg, &self.obsidian_state, now) {
+            return;
+        }
+        let fg = crate::obsidian::foreground_pid();
+        let changed = crate::obsidian::enforce(&self.cfg, &mut self.obsidian_state, now, fg);
+        self.obsidian_state.last_run_ts = now;
+        if changed > 0 {
+            self.log(&format!(
+                "Obsidian wing: {} ({} procesů, {} MB)",
+                self.obsidian_state.last_action,
+                self.obsidian_state.processes,
+                self.obsidian_state.rss_mb
+            ));
+        }
+        if self.obsidian_state.detected {
+            if !self.obsidian_announced {
+                self.obsidian_announced = true;
+                self.log(&format!(
+                    "Obsidian wing: detekován ({} procesů, {} MB); na pozadí nice {}",
+                    self.obsidian_state.processes,
+                    self.obsidian_state.rss_mb,
+                    self.cfg.obsidian_nice
+                ));
+            }
+        } else {
+            self.obsidian_announced = false;
         }
     }
 
@@ -731,6 +815,9 @@ impl Daemon {
         self.log("stop: obnovuji původní hodnoty (snapshot)");
         restore_snapshot(&self.cfg, &self.snapshot);
         crate::gpu::restore(&self.cfg, &self.gpu_snapshot);
+        if crate::obsidian::restore_all(&mut self.obsidian_state) > 0 {
+            self.log("Obsidian wing: při stopu vrácena priorita");
+        }
         let _ = fs::remove_file(&self.socket_path);
         let _ = fs::remove_file(&self.status_path);
     }
