@@ -37,6 +37,10 @@ sudo ./install.sh
 system-optimizer status
 ```
 
+V terminálu příkaz `so` otevře interaktivní přehled; `so status` zobrazí jeden
+stav a `so watch` jej průběžně obnovuje. Dashboard se přizpůsobí šířce terminálu;
+`NO_COLOR=1` vypne ANSI barvy pro skripty a čistý výstup.
+
 Jazyk výstupu je ve výchozím stavu angličtina: `--lang cs` (nebo `SO_LANG=cs`).
 
 Chování automatiky lze upravit v `/etc/system-optimizer/config.conf` v sekci

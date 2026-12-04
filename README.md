@@ -85,6 +85,11 @@ sudo ./install.sh                                   # systemd unit + CLI wrapper
 system-optimizer status                             # `so` is the short alias
 ```
 
+In a terminal, `so` opens the interactive dashboard; `so status` prints a
+single snapshot and `so watch` refreshes continuously. The dashboard adapts to
+terminal width, and `NO_COLOR=1` disables ANSI colors for readable output and
+scripts.
+
 Language of the CLI output is English by default:
 
 ```bash
