@@ -31,6 +31,29 @@ pub fn read_u64<P: AsRef<Path>>(p: P) -> u64 {
         .unwrap_or(0)
 }
 
+pub fn on_battery() -> bool {
+    on_battery_at(Path::new("/sys"))
+}
+
+fn on_battery_at(sysfs_root: &Path) -> bool {
+    let supplies = match fs::read_dir(sysfs_root.join("class/power_supply")) {
+        Ok(supplies) => supplies,
+        Err(_) => return false,
+    };
+    let mut battery_discharging = false;
+    let mut external_power_online = false;
+    for supply in supplies.flatten() {
+        let path = supply.path();
+        let kind = read_file(path.join("type")).unwrap_or_default();
+        if kind == "Battery" {
+            battery_discharging |= read_file(path.join("status")).as_deref() == Some("Discharging");
+        } else if read_file(path.join("online")).as_deref() == Some("1") {
+            external_power_online = true;
+        }
+    }
+    battery_discharging && !external_power_online
+}
+
 /// Hodnoty z /proc/meminfo v kB (0 = položka nedostupná).
 #[derive(Clone, Copy, Default)]
 pub struct MemInfo {
@@ -152,6 +175,45 @@ pub fn read_max_pct() -> String {
     read_file(MAX_PCT).unwrap_or_default()
 }
 
+fn compatible_policy_value(
+    policy: &Path,
+    current_name: &str,
+    available_name: &str,
+    requested: &str,
+    snapshot: &str,
+) -> String {
+    let available_path = policy.join(available_name);
+    let Some(available) = read_file(available_path) else {
+        return requested.to_string();
+    };
+    let options: Vec<&str> = available.split_whitespace().collect();
+    if options.contains(&requested) {
+        requested.to_string()
+    } else if options.contains(&snapshot) {
+        snapshot.to_string()
+    } else if let Some(first) = options.first() {
+        (*first).to_string()
+    } else {
+        read_file(policy.join(current_name)).unwrap_or_else(|| requested.to_string())
+    }
+}
+
+fn desired_min_freq(policy: &Path, requested: Option<&str>, snap: &Snapshot) -> Option<String> {
+    let value = requested.or_else(|| snap_min_freq(snap))?;
+    let mut freq = value.parse::<u64>().ok()?;
+    if requested.is_some() {
+        let min = read_u64(policy.join("cpuinfo_min_freq"));
+        let max = read_u64(policy.join("cpuinfo_max_freq"));
+        if min > 0 {
+            freq = freq.max(min);
+        }
+        if max > 0 {
+            freq = freq.min(max);
+        }
+    }
+    Some(freq.to_string())
+}
+
 fn snap_min_freq(snap: &Snapshot) -> Option<&str> {
     if snap.min_freq.is_empty() {
         None
@@ -215,21 +277,34 @@ pub fn profile_drift(cfg: &Config, profile: &str, snap: &Snapshot, thermal: bool
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
+        let wanted_gov = compatible_policy_value(
+            &p,
+            "scaling_governor",
+            "scaling_available_governors",
+            sp.gov,
+            &snap.gov,
+        );
         let cur_gov = read_file(p.join("scaling_governor")).unwrap_or_default();
-        if cur_gov != sp.gov {
+        if cur_gov != wanted_gov {
             d.push(format!("{name}:gov"));
         }
         let epp = p.join("energy_performance_preference");
         if epp.exists() {
+            let wanted_epp = compatible_policy_value(
+                &p,
+                "energy_performance_preference",
+                "energy_performance_available_preferences",
+                sp.epp,
+                &snap.epp,
+            );
             let cur = read_file(&epp).unwrap_or_default();
-            if cur != sp.epp {
+            if cur != wanted_epp {
                 d.push(format!("{name}:epp"));
             }
         }
         let cur_min = read_file(p.join("scaling_min_freq")).unwrap_or_default();
-        let want_min = sp.min_freq.or_else(|| snap_min_freq(snap));
-        if let Some(w) = want_min {
-            if !cur_min.is_empty() && cur_min != w {
+        if let Some(want_min) = desired_min_freq(&p, sp.min_freq, snap) {
+            if !cur_min.is_empty() && cur_min != want_min {
                 d.push(format!("{name}:min_freq"));
             }
         }
@@ -258,16 +333,31 @@ pub fn apply_profile(cfg: &Config, profile: &str, snap: &Snapshot, thermal: bool
     let sp = spec(profile);
     let mut fails = 0u32;
     for p in policy_dirs() {
-        if !write_sys(cfg, p.join("scaling_governor"), sp.gov) {
+        let wanted_gov = compatible_policy_value(
+            &p,
+            "scaling_governor",
+            "scaling_available_governors",
+            sp.gov,
+            &snap.gov,
+        );
+        if !write_sys(cfg, p.join("scaling_governor"), &wanted_gov) {
             fails += 1;
         }
         let epp = p.join("energy_performance_preference");
-        if epp.exists() && !write_sys(cfg, &epp, sp.epp) {
-            fails += 1;
+        if epp.exists() {
+            let wanted_epp = compatible_policy_value(
+                &p,
+                "energy_performance_preference",
+                "energy_performance_available_preferences",
+                sp.epp,
+                &snap.epp,
+            );
+            if !write_sys(cfg, &epp, &wanted_epp) {
+                fails += 1;
+            }
         }
-        let want_min = sp.min_freq.or_else(|| snap_min_freq(snap));
-        if let Some(v) = want_min {
-            if !write_sys(cfg, p.join("scaling_min_freq"), v) {
+        if let Some(want_min) = desired_min_freq(&p, sp.min_freq, snap) {
+            if !write_sys(cfg, p.join("scaling_min_freq"), &want_min) {
                 fails += 1;
             }
         }
@@ -465,4 +555,103 @@ pub fn group_id(name: &str) -> Option<u32> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_sysfs_root() -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "system-optimizer-sysfs-{}-{unique}",
+            std::process::id()
+        ));
+        let battery = root.join("class/power_supply/BAT0");
+        fs::create_dir_all(&battery).unwrap();
+        fs::write(battery.join("type"), "Battery\n").unwrap();
+        fs::write(battery.join("status"), "Discharging\n").unwrap();
+        root
+    }
+
+    #[test]
+    fn detects_discharging_battery() {
+        let root = test_sysfs_root();
+        assert!(on_battery_at(&root));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn external_power_overrides_battery_status() {
+        let root = test_sysfs_root();
+        let ac = root.join("class/power_supply/AC");
+        fs::create_dir_all(&ac).unwrap();
+        fs::write(ac.join("type"), "Mains\n").unwrap();
+        fs::write(ac.join("online"), "1\n").unwrap();
+        assert!(!on_battery_at(&root));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn profile_settings_fall_back_to_supported_hardware_values() {
+        let root = test_sysfs_root();
+        let policy = root.join("policy0");
+        fs::create_dir_all(&policy).unwrap();
+        fs::write(
+            policy.join("scaling_available_governors"),
+            "schedutil performance\n",
+        )
+        .unwrap();
+        fs::write(policy.join("scaling_governor"), "schedutil\n").unwrap();
+        fs::write(
+            policy.join("energy_performance_available_preferences"),
+            "balance_power balance_performance\n",
+        )
+        .unwrap();
+        fs::write(
+            policy.join("energy_performance_preference"),
+            "balance_power\n",
+        )
+        .unwrap();
+        fs::write(policy.join("cpuinfo_min_freq"), "1200000\n").unwrap();
+        fs::write(policy.join("cpuinfo_max_freq"), "4200000\n").unwrap();
+
+        assert_eq!(
+            compatible_policy_value(
+                &policy,
+                "scaling_governor",
+                "scaling_available_governors",
+                "powersave",
+                "schedutil"
+            ),
+            "schedutil"
+        );
+        assert_eq!(
+            compatible_policy_value(
+                &policy,
+                "energy_performance_preference",
+                "energy_performance_available_preferences",
+                "balance_performance",
+                "balance_power"
+            ),
+            "balance_performance"
+        );
+        let snap = Snapshot {
+            min_freq: "1200000".into(),
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            desired_min_freq(&policy, Some("800000"), &snap).as_deref(),
+            Some("1200000")
+        );
+        assert_eq!(
+            desired_min_freq(&policy, Some("5000000"), &snap).as_deref(),
+            Some("4200000")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }

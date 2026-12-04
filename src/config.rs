@@ -32,6 +32,7 @@ pub struct Config {
     pub throttle_hold_s: u64,
     pub auto_enabled: bool,
     pub auto_profile: String,
+    pub battery_profile: String,
     pub auto_enter_pct: f64,
     pub auto_enter_core_pct: f64,
     pub auto_enter_s: u64,
@@ -194,6 +195,7 @@ impl Config {
             throttle_hold_s: 60,
             auto_enabled: true,
             auto_profile: "boost".to_string(),
+            battery_profile: "eco".to_string(),
             auto_enter_pct: 70.0,
             auto_enter_core_pct: 90.0,
             auto_enter_s: 3,
@@ -416,137 +418,6 @@ impl Config {
                         c.baseline_reapply_s =
                             val.parse::<u64>().unwrap_or(c.baseline_reapply_s).max(10)
                     }
-                    "gpu" => match key {
-                        "enabled" => c.gpu_enabled = parse_bool(val, c.gpu_enabled),
-                        "control" => c.gpu_control = parse_bool(val, c.gpu_control),
-                        "nvidia_power_limit_w" => {
-                            c.gpu_nvidia_power_limit_w = val
-                                .parse::<u64>()
-                                .unwrap_or(c.gpu_nvidia_power_limit_w)
-                                .min(1000)
-                        }
-                        "nvidia_clock_lock" => c.gpu_nvidia_clock_lock = val.to_string(),
-                        _ => {}
-                    },
-                    "lsp" => match key {
-                        "enabled" => c.lsp_enabled = parse_bool(val, c.lsp_enabled),
-                        "policy" => {
-                            let v = val.trim().to_lowercase();
-                            if v == "orphans" || v == "duplicates" {
-                                c.lsp_policy = v;
-                            }
-                        }
-                        "interval_s" => {
-                            c.lsp_interval_s = val
-                                .parse::<u64>()
-                                .unwrap_or(c.lsp_interval_s)
-                                .clamp(5, 86400)
-                        }
-                        "keep_per_project" => {
-                            c.lsp_keep_per_project = val
-                                .parse::<usize>()
-                                .unwrap_or(c.lsp_keep_per_project)
-                                .clamp(1, 16)
-                        }
-                        "idle_ticks_max" => {
-                            c.lsp_idle_ticks_max = val
-                                .parse::<u64>()
-                                .unwrap_or(c.lsp_idle_ticks_max)
-                                .clamp(10, 100_000)
-                        }
-                        "pause_in_performance" => {
-                            c.lsp_pause_in_performance = parse_bool(val, c.lsp_pause_in_performance)
-                        }
-                        "patterns" => {
-                            let list: Vec<String> = val
-                                .split(',')
-                                .map(|s| s.trim().to_lowercase())
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            if !list.is_empty() {
-                                c.lsp_patterns = list;
-                            }
-                        }
-                        "owners" => {
-                            let list: Vec<String> = val
-                                .split(',')
-                                .map(|s| s.trim().to_lowercase())
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            if !list.is_empty() {
-                                c.lsp_owners = list;
-                            }
-                        }
-                        _ => {}
-                    },
-                    "obsidian" => match key {
-                        "enabled" => c.obsidian_enabled = parse_bool(val, c.obsidian_enabled),
-                        "interval_s" => {
-                            c.obsidian_interval_s = val
-                                .parse::<u64>()
-                                .unwrap_or(c.obsidian_interval_s)
-                                .clamp(5, 3600)
-                        }
-                        "nice" => {
-                            c.obsidian_nice =
-                                val.parse::<i32>().unwrap_or(c.obsidian_nice).clamp(1, 19)
-                        }
-                        "idle_ticks_max" => {
-                            c.obsidian_idle_ticks_max = val
-                                .parse::<u64>()
-                                .unwrap_or(c.obsidian_idle_ticks_max)
-                                .clamp(10, 100_000)
-                        }
-                        "idle_scans" => {
-                            c.obsidian_idle_scans = val
-                                .parse::<u32>()
-                                .unwrap_or(c.obsidian_idle_scans)
-                                .clamp(1, 30)
-                        }
-                        "pattern" => c.obsidian_pattern = val.to_string(),
-                        _ => {}
-                    },
-                    "mcp" => match key {
-                        "enabled" => c.mcp_enabled = parse_bool(val, c.mcp_enabled),
-                        "policy" => {
-                            let v = val.trim().to_lowercase();
-                            if v == "orphans" || v == "duplicates" {
-                                c.mcp_policy = v;
-                            }
-                        }
-                        "interval_s" => {
-                            c.mcp_interval_s = val
-                                .parse::<u64>()
-                                .unwrap_or(c.mcp_interval_s)
-                                .clamp(5, 86400)
-                        }
-                        "keep_per_name" => {
-                            c.mcp_keep_per_name = val
-                                .parse::<usize>()
-                                .unwrap_or(c.mcp_keep_per_name)
-                                .clamp(1, 16)
-                        }
-                        "idle_ticks_max" => {
-                            c.mcp_idle_ticks_max = val
-                                .parse::<u64>()
-                                .unwrap_or(c.mcp_idle_ticks_max)
-                                .clamp(10, 100_000)
-                        }
-                        "pause_in_performance" => {
-                            c.mcp_pause_in_performance = parse_bool(val, c.mcp_pause_in_performance)
-                        }
-                        "patterns" => {
-                            let list: Vec<String> = val
-                                .split(',')
-                                .map(|s| s.trim().to_lowercase())
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            if !list.is_empty() {
-                                c.mcp_patterns = list;
-                            }
-                        }
-                        _ => {}
-                    },
                     "sysctl" => {
                         c.sysctl.clear();
                         for part in val.split(';') {
@@ -569,11 +440,147 @@ impl Config {
                     }
                     _ => {}
                 },
+                "gpu" => match key {
+                    "enabled" => c.gpu_enabled = parse_bool(val, c.gpu_enabled),
+                    "control" => c.gpu_control = parse_bool(val, c.gpu_control),
+                    "nvidia_power_limit_w" => {
+                        c.gpu_nvidia_power_limit_w = val
+                            .parse::<u64>()
+                            .unwrap_or(c.gpu_nvidia_power_limit_w)
+                            .min(1000)
+                    }
+                    "nvidia_clock_lock" => c.gpu_nvidia_clock_lock = val.to_string(),
+                    _ => {}
+                },
+                "lsp" => match key {
+                    "enabled" => c.lsp_enabled = parse_bool(val, c.lsp_enabled),
+                    "policy" => {
+                        let v = val.trim().to_lowercase();
+                        if v == "orphans" || v == "duplicates" {
+                            c.lsp_policy = v;
+                        }
+                    }
+                    "interval_s" => {
+                        c.lsp_interval_s = val
+                            .parse::<u64>()
+                            .unwrap_or(c.lsp_interval_s)
+                            .clamp(5, 86400)
+                    }
+                    "keep_per_project" => {
+                        c.lsp_keep_per_project = val
+                            .parse::<usize>()
+                            .unwrap_or(c.lsp_keep_per_project)
+                            .clamp(1, 16)
+                    }
+                    "idle_ticks_max" => {
+                        c.lsp_idle_ticks_max = val
+                            .parse::<u64>()
+                            .unwrap_or(c.lsp_idle_ticks_max)
+                            .clamp(10, 100_000)
+                    }
+                    "pause_in_performance" => {
+                        c.lsp_pause_in_performance = parse_bool(val, c.lsp_pause_in_performance)
+                    }
+                    "patterns" => {
+                        let list: Vec<String> = val
+                            .split(',')
+                            .map(|s| s.trim().to_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !list.is_empty() {
+                            c.lsp_patterns = list;
+                        }
+                    }
+                    "owners" => {
+                        let list: Vec<String> = val
+                            .split(',')
+                            .map(|s| s.trim().to_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !list.is_empty() {
+                            c.lsp_owners = list;
+                        }
+                    }
+                    _ => {}
+                },
+                "obsidian" => match key {
+                    "enabled" => c.obsidian_enabled = parse_bool(val, c.obsidian_enabled),
+                    "interval_s" => {
+                        c.obsidian_interval_s = val
+                            .parse::<u64>()
+                            .unwrap_or(c.obsidian_interval_s)
+                            .clamp(5, 3600)
+                    }
+                    "nice" => {
+                        c.obsidian_nice = val.parse::<i32>().unwrap_or(c.obsidian_nice).clamp(1, 19)
+                    }
+                    "idle_ticks_max" => {
+                        c.obsidian_idle_ticks_max = val
+                            .parse::<u64>()
+                            .unwrap_or(c.obsidian_idle_ticks_max)
+                            .clamp(10, 100_000)
+                    }
+                    "idle_scans" => {
+                        c.obsidian_idle_scans = val
+                            .parse::<u32>()
+                            .unwrap_or(c.obsidian_idle_scans)
+                            .clamp(1, 30)
+                    }
+                    "pattern" => c.obsidian_pattern = val.to_string(),
+                    _ => {}
+                },
+                "mcp" => match key {
+                    "enabled" => c.mcp_enabled = parse_bool(val, c.mcp_enabled),
+                    "policy" => {
+                        let v = val.trim().to_lowercase();
+                        if v == "orphans" || v == "duplicates" {
+                            c.mcp_policy = v;
+                        }
+                    }
+                    "interval_s" => {
+                        c.mcp_interval_s = val
+                            .parse::<u64>()
+                            .unwrap_or(c.mcp_interval_s)
+                            .clamp(5, 86400)
+                    }
+                    "keep_per_name" => {
+                        c.mcp_keep_per_name = val
+                            .parse::<usize>()
+                            .unwrap_or(c.mcp_keep_per_name)
+                            .clamp(1, 16)
+                    }
+                    "idle_ticks_max" => {
+                        c.mcp_idle_ticks_max = val
+                            .parse::<u64>()
+                            .unwrap_or(c.mcp_idle_ticks_max)
+                            .clamp(10, 100_000)
+                    }
+                    "pause_in_performance" => {
+                        c.mcp_pause_in_performance = parse_bool(val, c.mcp_pause_in_performance)
+                    }
+                    "patterns" => {
+                        let list: Vec<String> = val
+                            .split(',')
+                            .map(|s| s.trim().to_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !list.is_empty() {
+                            c.mcp_patterns = list;
+                        }
+                    }
+                    _ => {}
+                },
                 "auto" => match key {
                     "enabled" => c.auto_enabled = parse_bool(val, c.auto_enabled),
                     "profile" => {
                         if crate::sysfs::valid_profile(val) {
                             c.auto_profile = val.to_string();
+                        }
+                    }
+                    "battery_profile" => {
+                        let profile = val.trim().to_lowercase();
+                        if profile == "off" || crate::sysfs::valid_profile(&profile) {
+                            c.battery_profile = profile;
                         }
                     }
                     "enter_pct" => {
@@ -737,4 +744,59 @@ fn valid_key(k: &str) -> bool {
 
 fn valid_val(v: &str) -> bool {
     !v.is_empty() && v.len() < 128 && v.chars().all(|ch| ch.is_ascii_graphic() && ch != ';')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn feature_sections_and_battery_profile_are_loaded() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "system-optimizer-config-{}-{unique}.conf",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            "[gpu]\nenabled = 0\ncontrol = 0\n\
+             [lsp]\nenabled = 0\npolicy = duplicates\npatterns = clangd, rust-analyzer\n\
+             [obsidian]\nnice = 15\n\
+             [mcp]\nenabled = 0\npolicy = duplicates\n\
+             [auto]\nbattery_profile = performance\n",
+        )
+        .unwrap();
+
+        let cfg = Config::load(&path, PathBuf::from("/tmp/system-optimizer-test"));
+        fs::remove_file(path).unwrap();
+
+        assert!(!cfg.gpu_enabled);
+        assert!(!cfg.gpu_control);
+        assert!(!cfg.lsp_enabled);
+        assert_eq!(cfg.lsp_policy, "duplicates");
+        assert_eq!(cfg.lsp_patterns, ["clangd", "rust-analyzer"]);
+        assert_eq!(cfg.obsidian_nice, 15);
+        assert!(!cfg.mcp_enabled);
+        assert_eq!(cfg.mcp_policy, "duplicates");
+        assert_eq!(cfg.battery_profile, "performance");
+    }
+
+    #[test]
+    fn battery_profile_accepts_off_and_rejects_unknown_values() {
+        for (setting, expected) in [("off", "off"), ("not-a-profile", "eco")] {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!("system-optimizer-battery-{unique}.conf"));
+            fs::write(&path, format!("[auto]\nbattery_profile = {setting}\n")).unwrap();
+            let cfg = Config::load(&path, PathBuf::from("/tmp/system-optimizer-test"));
+            fs::remove_file(path).unwrap();
+            assert_eq!(cfg.battery_profile, expected);
+        }
+    }
 }

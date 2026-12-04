@@ -9,6 +9,10 @@ guard and RAM pressure relief, and reverts everything on exit.
 The point of this version is that it **detects the machine first**: a CPU
 without EPP, a board without thermal sensors or a laptop on battery gets a
 different plan instead of sysfs writes that silently fail.
+Automatic mode switches profiles for sustained workloads and uses a configurable
+power-saving profile on battery. CPU governor, EPP and frequency targets are
+adapted to the options and limits exposed by each hardware policy; manual
+profile selection still takes precedence.
 
 ```
 $ system-optimizerd detect
@@ -88,6 +92,11 @@ system-optimizerd detect --lang cs      # also: de, es
 SO_LANG=de system-optimizerd detect
 ```
 
+Automatic behavior is configurable in `/etc/system-optimizer/config.conf` under
+`[auto]`: `profile` selects the sustained-load profile and `battery_profile`
+selects the battery profile (`eco` by default, or `off`). Manual profile
+selection takes precedence. Apply edits with `so reload`.
+
 ## Windows
 
 `windows/agent.ps1` implements the same policy with what Windows actually has:
@@ -125,7 +134,7 @@ file that does not exist. See `docs/COMPATIBILITY.md`.
 ## Verification
 
 ```
-cargo test           50 passed
+cargo test           56 passed
 cargo build --release   ok
 system-optimizerd detect --json   valid JSON on this machine
 ```
