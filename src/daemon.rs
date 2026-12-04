@@ -736,7 +736,12 @@ impl Daemon {
             base = m.clone();
             reason = "ručně (sticky)".to_string();
         } else {
-            base = self.cfg.default_profile.clone();
+            let on_battery = self.cfg.battery_profile != "off" && crate::sysfs::on_battery();
+            base = if on_battery {
+                self.cfg.battery_profile.clone()
+            } else {
+                self.cfg.default_profile.clone()
+            };
             let mut best = rank(&base);
             for h in self.holds.values() {
                 let r = rank(&h.profile);
@@ -754,6 +759,8 @@ impl Daemon {
                     .map(|(k, _)| k.clone())
                     .collect();
                 reason = format!("drží: {}", ids.join(", "));
+            } else if on_battery {
+                reason = "baterie".to_string();
             } else {
                 reason = "výchozí".to_string();
             }

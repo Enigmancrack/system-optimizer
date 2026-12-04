@@ -8,6 +8,8 @@ pojistku a úlevu paměti, a při ukončení vrátí všechny zapsané hodnoty z
 
 Smysl téhle verze je v detekci: CPU bez EPP, deska bez teplotních senzorů nebo
 notebook na baterii dostane jiný plán místo zápisů do sysfs, které tiše selžou.
+Automatika přepíná profily podle zátěže, hlídá baterii a respektuje jen
+možnosti, které daný CPU skutečně nabízí. Ruční profil má vždy přednost.
 
 ## Funkce
 
@@ -37,6 +39,12 @@ system-optimizer status
 
 Jazyk výstupu je ve výchozím stavu angličtina: `--lang cs` (nebo `SO_LANG=cs`).
 
+Chování automatiky lze upravit v `/etc/system-optimizer/config.conf` v sekci
+`[auto]`: `profile` určuje profil při náročné zátěži a `battery_profile` výchozí
+profil při napájení z baterie (`eco`, `normal`, `performance`, `boost` nebo
+`off`). Ruční přepnutí profilu přes `so` má přednost; změny konfigurace se
+načtou přes `so reload`.
+
 ## Kompatibilita
 
 | OS | démon | detekce |
@@ -64,7 +72,7 @@ ne předpokládá — matice ověření v [docs/WINDOWS-OMEN.md](docs/WINDOWS-OM
 
 ## Ověření
 
-`cargo test` → 50 testů, `cargo build --release` projde, `detect --json` vrátí
+`cargo test` → 56 testů, `cargo build --release` projde, `detect --json` vrátí
 platný JSON.
 
 ## Licence

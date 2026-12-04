@@ -50,11 +50,9 @@ impl Lang {
             }
             i += 1;
         }
-        for key in ["SO_LANG"] {
-            if let Ok(value) = std::env::var(key) {
-                if let Some(lang) = Self::from_locale(&value) {
-                    return lang;
-                }
+        if let Ok(value) = std::env::var("SO_LANG") {
+            if let Some(lang) = Self::from_locale(&value) {
+                return lang;
             }
         }
         Self::En
