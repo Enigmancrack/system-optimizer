@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TMP=$(mktemp -d)
-trap 'rm -f "$TMP/status.json" "$TMP/error"; rmdir "$TMP"' EXIT
+trap 'rm -rf "$TMP"' EXIT
 STATUS_FILE="$TMP/status.json"
 
 cat >"$STATUS_FILE" <<'JSON'
@@ -101,4 +101,61 @@ if SO_STATUS_FILE="$TMP/missing.json" "$ROOT/bin/system-optimizer" status >/dev/
 fi
 grep -Fq 'démon neběží' "$TMP/error"
 
+# Telemetrie vypnutá a bez token souboru = stav bez sítě, exit 0, žádné soubory.
+TG_DIR="$TMP/telemetry"
+mkdir -p "$TG_DIR"
+cat >"$TG_DIR/config.conf" <<EOF
+[telemetry]
+# komentář musí přežít on/off
+enabled = 0                 # vypnuto = jen lokální stav
+interval_s = 300
+token_file = $TG_DIR/missing.env
+queue_dir = $TG_DIR/state
+EOF
+cp "$TG_DIR/config.conf" "$TG_DIR/before.conf"
+export SO_CONFIG="$TG_DIR/config.conf"
+unset SO_DAEMON || true
+if [ -x "$ROOT/target/release/system-optimizerd" ]; then
+    SO_DAEMON="$ROOT/target/release/system-optimizerd"
+fi
+export SO_DAEMON="${SO_DAEMON:-}"
+
+tg_out=$(NO_COLOR=1 "$ROOT/bin/system-optimizer" telemetry) && tg_rc=0 || tg_rc=$?
+if [ "$tg_rc" -ne 0 ]; then
+    printf 'telemetry status with telemetry off exited %s\n%s\n' "$tg_rc" "$tg_out" >&2
+    exit 1
+fi
+grep -Fq 'telemetrie: vypnuta' <<<"$tg_out" || {
+    printf 'telemetry status did not report "vypnuta":\n%s\n' "$tg_out" >&2
+    exit 1
+}
+if grep -Eq '[0-9]{6,}:[A-Za-z0-9_-]{20,}' <<<"$tg_out"; then
+    echo "telemetry status leaked something shaped like a bot token" >&2
+    exit 1
+fi
+if find "$TG_DIR/state" -type f \( -name '*.json' -o -name '*.jsonl' -o -name 'state' \) 2>/dev/null | grep -q .; then
+    find "$TG_DIR/state" -type f >&2
+    echo "telemetry off wrote spool files" >&2
+    exit 1
+fi
+
+# on/off smí přepsat jediný řádek a nesmí ztratit komentáře.
+"$ROOT/bin/system-optimizer" telemetry on >/dev/null
+on_diff=$(diff -u "$TG_DIR/before.conf" "$TG_DIR/config.conf" || true)
+[ "$(grep -c '^[+-][^+-]' <<<"$on_diff")" -eq 2 ] || {
+    printf 'telemetry on changed more than the enabled line:\n%s\n' "$on_diff" >&2
+    exit 1
+}
+grep -Fq -- '-enabled = 0                 # vypnuto = jen lokální stav' <<<"$on_diff"
+grep -Fq -- '+enabled = 1                 # vypnuto = jen lokální stav' <<<"$on_diff"
+grep -Fq '# komentář musí přežít on/off' "$TG_DIR/config.conf"
+grep -Fq 'telemetrie: zapnuta' <<<"$(NO_COLOR=1 "$ROOT/bin/system-optimizer" telemetry)"
+"$ROOT/bin/system-optimizer" telemetry off >/dev/null
+diff -q "$TG_DIR/before.conf" "$TG_DIR/config.conf" >/dev/null || {
+    echo "telemetry on/off did not round-trip the config byte for byte" >&2
+    exit 1
+}
+unset SO_CONFIG SO_DAEMON
+
 echo "CLI dashboard, help, no-color output, and interactive menu passed"
+echo "telemetry off, on/off config rewrite, and token-free status passed"

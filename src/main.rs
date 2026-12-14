@@ -35,6 +35,7 @@ mod ram;
 mod sampler;
 mod sysfs;
 mod system;
+mod telemetry;
 
 use std::env;
 use std::path::PathBuf;
@@ -77,6 +78,10 @@ fn main() {
             cfg.interval_ms,
             cfg.dry_run
         );
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "telemetry") {
+        telemetry::cli(&cfg, &args[pos + 1..]);
         return;
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {

@@ -41,6 +41,8 @@ PŘEHLED A ÚDRŽBA
   so obsidian [on|off|now|restore]   priorita Obsidianu na pozadí
   so tune [apply]       stav nebo obnovení baseline sysctl
   so bench [sekundy]    CPU benchmark (vyžaduje stress-ng)
+  so telemetry [status|show|tail [n]|flush|test|on|off|export [cesta]|id [--regen]|seal|unseal --check]
+                        opt-in telemetrie do Telegramu (výchozí: vypnuto)
 
 SYSTÉM
   so reload             znovu načíst konfiguraci
@@ -768,7 +770,7 @@ _so_complete() {
     local cur prev cmds
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    cmds="status watch why json version menu turbo save toggle profile auto bench hold release top ram mcp lsp obsidian log tune reload completion help"
+    cmds="status watch why json version menu turbo save toggle profile auto bench hold release top ram mcp lsp obsidian log tune reload telemetry completion help"
     case "$prev" in
         profile|hold) COMPREPLY=( $(compgen -W "eco normal performance boost" -- "$cur") ) ;;
         release) COMPREPLY=( $(compgen -W "manual auto steam mc dummynation" -- "$cur") ) ;;
@@ -778,6 +780,7 @@ _so_complete() {
         obsidian | obs) COMPREPLY=( $(compgen -W "on off now restore status" -- "$cur") ) ;;
         mcp) COMPREPLY=( $(compgen -W "now on off status" -- "$cur") ) ;;
         tune) COMPREPLY=( $(compgen -W "apply status" -- "$cur") ) ;;
+        telemetry | tg) COMPREPLY=( $(compgen -W "status show tail flush test on off export" -- "$cur") ) ;;
         *) COMPREPLY=( $(compgen -W "$cmds" -- "$cur") ) ;;
     esac
 }
@@ -819,6 +822,300 @@ show_tune_content() {
 
 show_tune() {
     panel "SYSCTL LADĚNÍ" show_tune_content "$@"
+}
+
+# ── Telemetrie (opt-in) ─────────────────────────────────────────────────
+# Spool, frontu, token i odesílání drží démon (src/telemetry.rs) — bash jen
+# předává argumenty, aby formát souborů měl jediný zdroj pravdy. `on`/`off`
+# přepisuje config tady, protože na to démon příkaz nemá.
+
+trim() {
+    local v="$1"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s' "$v"
+}
+
+expand_tilde() {
+    case "$1" in
+        '~') printf '%s' "${HOME:-/root}" ;;
+        '~/'*) printf '%s/%s' "${HOME:-/root}" "${1:2}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+# Konfigurace démona: SO_CONFIG > /etc > config/config.conf z repa.
+telemetry_config_path() {
+    if [ -n "${SO_CONFIG:-}" ]; then
+        printf '%s' "$SO_CONFIG"
+        return 0
+    fi
+    if [ -f /etc/system-optimizer/config.conf ]; then
+        printf '%s' /etc/system-optimizer/config.conf
+        return 0
+    fi
+    local repo
+    repo=$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)
+    if [ -n "$repo" ] && [ -f "$repo/config/config.conf" ]; then
+        printf '%s' "$repo/config/config.conf"
+        return 0
+    fi
+    printf '%s' /etc/system-optimizer/config.conf
+}
+
+# Hodnota klíče z INI sekce (první výskyt; komentáře jako strip_inline_comment).
+conf_value() { # $1 sekce, $2 klíč
+    local want="${1,,}" section="" line key val cfg
+    cfg=$(telemetry_config_path)
+    [ -f "$cfg" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        case "$line" in
+            '['*']')
+                section="${line#\[}"
+                section="${section%%\]*}"
+                section="${section,,}"
+                section=$(trim "$section")
+                continue
+                ;;
+            '' | '#'* | ';'*) continue ;;
+        esac
+        [ "$section" = "$want" ] || continue
+        case "$line" in
+            *=*) ;;
+            *) continue ;;
+        esac
+        key=$(trim "${line%%=*}")
+        [ "$key" = "$2" ] || continue
+        val="${line#*=}"
+        case "$val" in
+            *'#'*)
+                local head="${val%%#*}"
+                if [ -z "$head" ] || [ "${head: -1}" = " " ] || [ "${head: -1}" = $'\t' ]; then
+                    val="$head"
+                fi
+                ;;
+        esac
+        trim "$val"
+        return 0
+    done <"$cfg"
+    return 1
+}
+
+telemetry_load() {
+    local v
+    TG_CFG=$(telemetry_config_path)
+    v=$(conf_value telemetry enabled) || v=""
+    case "${v,,}" in
+        1 | true | yes | on) TG_ENABLED=1 ;;
+        *) TG_ENABLED=0 ;;
+    esac
+    v=$(conf_value telemetry interval_s) || v=""
+    case "$v" in
+        '' | *[!0-9]*) v=300 ;;
+    esac
+    TG_INTERVAL=$((10#$v))
+    [ "$TG_INTERVAL" -lt 60 ] && TG_INTERVAL=60
+    [ "$TG_INTERVAL" -gt 3600 ] && TG_INTERVAL=3600
+    v=$(conf_value telemetry token_file) || v=""
+    [ -n "$v" ] || v="~/.config/system-optimizer/telemetry.env"
+    TG_TOKEN_FILE=$(expand_tilde "$v")
+    v=$(conf_value telemetry queue_dir) || v=""
+    [ -n "$v" ] || v="~/.local/state/system-optimizer/telemetry"
+    TG_DIR=$(expand_tilde "$v")
+}
+
+telemetry_state_word() {
+    if [ "${TG_ENABLED:-0}" = "1" ]; then
+        printf 'zapnuta'
+    else
+        printf 'vypnuta'
+    fi
+}
+
+# Binárka, která umí `telemetry` (starý build ho neznal a spadl by do démona).
+telemetry_daemon_ok() {
+    [ -x "$1" ] && grep -qa 'so telemetry' "$1" 2>/dev/null
+}
+
+telemetry_daemon() {
+    local repo c
+    repo=$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)
+    for c in "${SO_DAEMON:-}" \
+        "$repo/target/release/system-optimizerd" \
+        "$repo/build/system-optimizerd" \
+        "$repo/target/debug/system-optimizerd"; do
+        [ -n "$c" ] || continue
+        if telemetry_daemon_ok "$c"; then
+            printf '%s' "$c"
+            return 0
+        fi
+    done
+    c=$(command -v system-optimizerd 2>/dev/null)
+    if [ -n "$c" ] && telemetry_daemon_ok "$c"; then
+        printf '%s' "$c"
+        return 0
+    fi
+    return 1
+}
+
+# Hlavička je z configu (přesně `telemetrie: vypnuta|zapnuta`), zbytek z démona.
+telemetry_status() {
+    local bin
+    telemetry_load
+    printf 'telemetrie: %s\n' "$(telemetry_state_word)"
+    if bin=$(telemetry_daemon); then
+        "$bin" telemetry status | grep -v '^telemetrie\([[:space:]]\|$\)'
+        return 0
+    fi
+    printf '  interval    : %s s\n' "$TG_INTERVAL"
+    printf '  spool       : %s\n' "$TG_DIR"
+    printf '  token file  : %s\n' "$TG_TOKEN_FILE"
+    printf '  config      : %s\n' "$TG_CFG"
+    printf '  daemon      : not found — run cargo build --release or set SO_DAEMON\n'
+    return 0
+}
+
+ini_is_section() { # $1 řádek, $2 jméno sekce
+    local line="$1" section
+    case "$line" in
+        '['*']'*) ;;
+        *) return 1 ;;
+    esac
+    section="${line#\[}"
+    section="${section%%\]*}"
+    section="${section,,}"
+    section=$(trim "$section")
+    [ "$section" = "${2,,}" ]
+}
+
+ini_has_section() {
+    local line cfg
+    cfg=$(telemetry_config_path)
+    [ -f "$cfg" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        ini_is_section "${line%$'\r'}" "$1" && return 0
+    done <"$cfg"
+    return 1
+}
+
+ini_has_key() { # $1 sekce, $2 klíč
+    local line key cfg in_sec=0
+    cfg=$(telemetry_config_path)
+    [ -f "$cfg" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        if ini_is_section "$line" "$1"; then
+            in_sec=1
+            continue
+        fi
+        [ "$in_sec" = "1" ] || continue
+        case "$line" in
+            '['*']') return 1 ;;
+        esac
+        case "$line" in
+            *=*) ;;
+            *) continue ;;
+        esac
+        key=$(trim "${line%%=*}")
+        [ "$key" = "$2" ] && return 0
+    done <"$cfg"
+    return 1
+}
+
+# Přepíše jen hodnotu `enabled` v [telemetry]; zbytek souboru zůstává bajt na bajt.
+telemetry_toggle() { # $1 = 1|0
+    local want="$1" cfg tmp line out="" in_section=0 done_key=0 cr present=0 keyed=0
+    telemetry_load
+    cfg="$TG_CFG"
+    if [ ! -f "$cfg" ]; then
+        printf 'telemetry: config not found: %s\n' "$cfg" >&2
+        return 1
+    fi
+    if [ ! -w "$cfg" ]; then
+        printf 'telemetry: %s is not writable — run: sudo so telemetry %s\n' \
+            "$cfg" "$([ "$want" = "1" ] && printf 'on' || printf 'off')" >&2
+        return 1
+    fi
+    ini_has_section telemetry && present=1
+    ini_has_key telemetry enabled && keyed=1
+    tmp="$cfg.tmp.$$"
+    if [ "$present" = "1" ] && [ "$keyed" = "1" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            cr=""
+            case "$line" in
+                *$'\r') cr=$'\r'; line="${line%$'\r'}" ;;
+            esac
+            if [ "$in_section" = "0" ]; then
+                ini_is_section "$line" telemetry && in_section=1
+            elif [ "$done_key" = "0" ]; then
+                if ini_is_section "$line" telemetry; then
+                    :
+                elif [[ "$line" =~ ^([[:space:]]*enabled[[:space:]]*=[[:space:]]*)([^[:space:]#]*)(.*)$ ]]; then
+                    line="${BASH_REMATCH[1]}$want${BASH_REMATCH[3]}"
+                    done_key=1
+                fi
+            fi
+            out+="$line$cr"$'\n'
+        done <"$cfg"
+    elif [ "$present" = "1" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            cr=""
+            case "$line" in
+                *$'\r') cr=$'\r'; line="${line%$'\r'}" ;;
+            esac
+            out+="$line$cr"$'\n'
+            if [ "$in_section" = "0" ] && ini_is_section "$line" telemetry; then
+                out+="enabled = $want"$'\n'
+                in_section=1
+            fi
+        done <"$cfg"
+    else
+        out=$(cat "$cfg")
+        case "$out" in
+            *$'\n') ;;
+            *) out+=$'\n' ;;
+        esac
+        out+=$'\n[telemetry]\nenabled = '"$want"$'\n'
+    fi
+    printf '%s' "$out" >"$tmp" || {
+        rm -f "$tmp"
+        return 1
+    }
+    chmod --reference="$cfg" "$tmp" 2>/dev/null || chmod 644 "$tmp"
+    mv -f "$tmp" "$cfg" || return 1
+    if [ "$want" = "1" ]; then
+        printf 'telemetry: enabled in %s\n' "$cfg"
+    else
+        printf 'telemetry: disabled in %s\n' "$cfg"
+    fi
+    printf 'telemetry: applies after `so reload`\n'
+    return 0
+}
+
+telemetry_usage() {
+    printf 'usage: so telemetry [status|show|tail [n]|flush|test|on|off|export [path]|id [--regen]]\n' >&2
+}
+
+telemetry() {
+    local bin
+    case "${1:-status}" in
+        on) telemetry_toggle 1; return $? ;;
+        off) telemetry_toggle 0; return $? ;;
+        status | "") telemetry_status; return 0 ;;
+        help | -h | --help) ;;
+        show | tail | flush | test | export | id | seal | unseal) ;;
+        *)
+            telemetry_usage
+            exit 2
+            ;;
+    esac
+    if bin=$(telemetry_daemon); then
+        "$bin" telemetry "$@"
+        return $?
+    fi
+    printf 'telemetry: daemon binary not found — run cargo build --release or set SO_DAEMON\n' >&2
+    return 1
 }
 
 case "${1:-status}" in
@@ -872,6 +1169,7 @@ case "${1:-status}" in
         esac
         ;;
     bench) show_bench "${2:-10}" ;;
+    telemetry | tg | tel) telemetry "${2:-status}" "${3:-}" ;;
     reload)
         so_send reload || exit 1
         echo

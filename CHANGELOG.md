@@ -4,6 +4,31 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers
 follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Opt-in Telegram telemetry. The daemon spools a periodic status sample (profile and
+  its reason, auto state, CPU/GPU/memory numbers, thermal guard, RAM relief, wing
+  counters, fired watcher rules, top consumers, config summary) under
+  `~/.local/state/system-optimizer/telemetry` and, only when `[telemetry] enabled = 1`,
+  sends it to the operator's own chat with `curl`. Off by default — no network calls
+  and no spool files unless enabled. The bot token and chat id come from a 0600 file
+  outside the repository (`token_file`, default
+  `~/.config/system-optimizer/telemetry.env`) and are never logged or sent. New
+  `so telemetry` subcommand: `status`, `show`, `tail`, `flush`, `test`, `on`, `off`,
+  `export <path>`, `id [--regen]`, `seal`, `unseal --check`. See `docs/TELEMETRY.md`.
+- Every telemetry sample carries a 4-digit machine id, hostname, OS, kernel and
+  CPU/RAM/GPU specs, so one feed from several machines stays attributable.
+- Delivery is activity-driven: profile change, thermal trip/clear, RAM level change
+  and watcher holds are sent immediately (coalesced by `event_min_gap_s`), the
+  `interval_s` heartbeat only covers quiet machines.
+- Send budget of 30 messages/hour and 400/day, Telegram `429` `retry_after` honoured,
+  `401`/`403` stops retrying; `so telemetry test` is limited to once a minute.
+- `so telemetry seal` stores the bot token obfuscated and machine-bound
+  (`~/.config/system-optimizer/telemetry.sealed`); the token is passed to curl on
+  stdin, scrubbed from every message and never printed by any subcommand.
+
 ## [4.5.3] — 2026-12-03
 
 ### Added

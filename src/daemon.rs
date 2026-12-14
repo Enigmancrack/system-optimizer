@@ -103,6 +103,8 @@ pub struct Daemon {
     pub(crate) listener: UnixListener,
     pub(crate) socket_path: PathBuf,
     pub(crate) status_path: PathBuf,
+    /// Poslední telemetrická zpráva — stejná se podruhé neloguje (stavová změna ano).
+    pub(crate) telemetry_last_msg: Option<String>,
 }
 
 impl Daemon {
@@ -183,6 +185,7 @@ impl Daemon {
             listener,
             socket_path,
             status_path,
+            telemetry_last_msg: None,
         })
     }
 
@@ -263,6 +266,8 @@ impl Daemon {
         self.maybe_lsp();
         self.maybe_obsidian();
         self.write_status();
+        // Až po zápisu statusu: telemetrie skládá vzorek z něj.
+        self.maybe_telemetry();
     }
 
     /// MCP wing: ukončí MCP servery, které už nikdo nevlastní (orphans), volitelně
@@ -372,6 +377,25 @@ impl Daemon {
         } else {
             self.log(&format!("RAM optimizer: selhalo ({detail})"));
         }
+    }
+
+    /// Opt-in telemetrie: `telemetry::tick` sám pozná, jestli je vzorek na řadě
+    /// (persistovaný `last_sample`, perioda `interval_s`) a vrací text jen při události —
+    /// takže se neloguje každý tick. Vypnuto ⇒ okamžitý návrat: žádný zápis, žádná síť.
+    fn maybe_telemetry(&mut self) {
+        if !self.cfg.telemetry_enabled {
+            return;
+        }
+        let msg = match crate::telemetry::tick(&self.cfg) {
+            Some(m) => m,
+            None => return,
+        };
+        // Stejná zpráva podruhé = jen šum (fronta čeká na Telegram); logujeme změnu stavu.
+        if self.telemetry_last_msg.as_deref() == Some(msg.as_str()) {
+            return;
+        }
+        self.log(&msg);
+        self.telemetry_last_msg = Some(msg);
     }
 
     /// GPU část profilu. Volá se tam, kde apply_profile — karty se ovládají

@@ -147,6 +147,21 @@ system-optimizerd detect --json   valid JSON on this machine
 Style lints from the original v4 sysfs code are allowed crate-wide for this
 release (documented in `src/main.rs`); correctness lints are not.
 
+## Telemetry
+
+Optional and off by default: the daemon spools a small status sample locally and,
+only if you switch it on, sends it to your own Telegram chat. A sample carries a
+4-digit machine id, hostname, OS and specs, so one feed read from several machines
+still says which box it describes (`so telemetry id`). Delivery is activity-driven —
+a profile switch, a thermal trip or a RAM relief goes out at once, a quiet machine
+only sends the heartbeat — and capped at 30 messages/hour and 400/day, so a stolen
+token cannot be used to spam you. The bot token can be kept out of plaintext with
+`so telemetry seal`: the sealed file is machine-bound and never prints the token.
+
+`so telemetry` shows the state; `so telemetry on|off` flips it. The exact field list,
+the spool location, the token rules and what is never sent are in
+[docs/TELEMETRY.md](docs/TELEMETRY.md).
+
 ## Licence
 
 MIT. See `LICENSE`.

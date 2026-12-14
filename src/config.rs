@@ -1,6 +1,6 @@
 //! Načtení a validace konfigurace (/etc/system-optimizer/config.conf).
-//! Formát: sekce [general] / [baseline] / [watch] / [ram] / [gpu] / [lsp] / [obsidian] / [mcp],
-//! řádky `key = value`, komentáře #.
+//! Formát: sekce [general] / [baseline] / [watch] / [ram] / [gpu] / [lsp] / [obsidian] / [mcp] /
+//! [telemetry], řádky `key = value`, komentáře #.
 //! Vadné řádky se přeskočí s varováním — démon nikdy nespadne kvůli configu.
 
 use std::fs;
@@ -93,6 +93,38 @@ pub struct Config {
     pub mcp_idle_ticks_max: u64,
     pub mcp_pause_in_performance: bool,
     pub mcp_patterns: Vec<String>,
+    // ── Telemetry (opt-in) ───────────────────────────────────────────────────
+    /// Opt-in Telegram telemetry. Off by default: with `false` the daemon makes
+    /// no network call and writes no spool file.
+    pub telemetry_enabled: bool,
+    /// Seconds between two heartbeat samples, clamped to 60–3600.
+    pub telemetry_interval_s: u64,
+    /// Minimum gap between two activity-driven messages, clamped to 5–3600.
+    pub telemetry_event_min_gap_s: u64,
+    /// Hard send budget per rolling hour, clamped to 1–600.
+    pub telemetry_max_sends_per_hour: u64,
+    /// Hard send budget per UTC day, clamped to 1–10000.
+    pub telemetry_max_sends_per_day: u64,
+    /// Read the token from the machine-bound sealed blob instead of plaintext.
+    pub telemetry_token_sealed: bool,
+    /// Sealed token blob written by `so telemetry seal`.
+    pub telemetry_sealed_file: PathBuf,
+    /// Optional command whose stdout is the token, e.g. `systemd-creds decrypt …`.
+    pub telemetry_token_cmd: String,
+    /// KEY=VALUE file with the bot token and chat id (must be mode 0600/0400).
+    pub telemetry_token_file: PathBuf,
+    /// Chat id override; empty means "use the one from the token file".
+    pub telemetry_chat_id: String,
+    /// Include up to five top CPU consumers (pid, name, cpu_pct, rss_kb).
+    pub telemetry_include_processes: bool,
+    /// Include the derived config summary (existing paths, thresholds, patterns).
+    pub telemetry_include_config: bool,
+    /// Spool directory for the local JSONL queue.
+    pub telemetry_queue_dir: PathBuf,
+    /// Drop spool files older than this many days, clamped to 1–365.
+    pub telemetry_retention_days: u64,
+    /// Soft size cap for the spool, clamped to 1–1024 MB.
+    pub telemetry_max_queue_mb: u64,
     pub sysctl: Vec<(String, String)>,
     pub watch: Vec<WatchRule>,
     pub runtime_dir: PathBuf,
@@ -176,6 +208,41 @@ fn default_group() -> String {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "root".to_string())
+}
+
+/// Domovský adresář uživatele; bez `$HOME` padá na `/root` (démon běží jako root).
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("/root"))
+}
+
+/// Rozšíří úvodní `~` / `~/` na domovský adresář, jinak vrátí cestu beze změny.
+pub fn expand_tilde(v: &str) -> PathBuf {
+    let v = v.trim();
+    if v == "~" {
+        return home_dir();
+    }
+    match v.strip_prefix("~/") {
+        Some(rest) => home_dir().join(rest),
+        None => PathBuf::from(v),
+    }
+}
+
+/// Výchozí soubor s tokenem (mode 0600/0400, mimo repozitář i config).
+pub fn default_token_file() -> PathBuf {
+    home_dir().join(".config/system-optimizer/telemetry.env")
+}
+
+/// Výchozí spool adresář telemetrie.
+pub fn default_queue_dir() -> PathBuf {
+    home_dir().join(".local/state/system-optimizer/telemetry")
+}
+
+/// Výchozí soubor s napečetěným (obfuskovaným) tokenem.
+pub fn default_sealed_file() -> PathBuf {
+    home_dir().join(".config/system-optimizer/telemetry.sealed")
 }
 
 impl Config {
@@ -294,6 +361,21 @@ impl Config {
                 "seznam-mcp".to_string(),
                 "sandbox-mcp".to_string(),
             ],
+            telemetry_enabled: false,
+            telemetry_interval_s: 300,
+            telemetry_event_min_gap_s: 30,
+            telemetry_max_sends_per_hour: 30,
+            telemetry_max_sends_per_day: 400,
+            telemetry_token_sealed: true,
+            telemetry_sealed_file: default_sealed_file(),
+            telemetry_token_cmd: String::new(),
+            telemetry_token_file: default_token_file(),
+            telemetry_chat_id: String::new(),
+            telemetry_include_processes: true,
+            telemetry_include_config: true,
+            telemetry_queue_dir: default_queue_dir(),
+            telemetry_retention_days: 7,
+            telemetry_max_queue_mb: 50,
             sysctl: vec![
                 ("vm.swappiness".into(), "10".into()),
                 ("vm.vfs_cache_pressure".into(), "50".into()),
@@ -570,6 +652,73 @@ impl Config {
                     }
                     _ => {}
                 },
+                "telemetry" => match key {
+                    "enabled" => c.telemetry_enabled = parse_bool(val, c.telemetry_enabled),
+                    "interval_s" => {
+                        c.telemetry_interval_s = val
+                            .parse::<u64>()
+                            .unwrap_or(c.telemetry_interval_s)
+                            .clamp(60, 3600)
+                    }
+                    "token_file" => {
+                        if !val.is_empty() {
+                            c.telemetry_token_file = expand_tilde(val);
+                        }
+                    }
+                    "chat_id" => c.telemetry_chat_id = val.to_string(),
+                    "include_processes" => {
+                        c.telemetry_include_processes =
+                            parse_bool(val, c.telemetry_include_processes)
+                    }
+                    "include_config" => {
+                        c.telemetry_include_config = parse_bool(val, c.telemetry_include_config)
+                    }
+                    "queue_dir" => {
+                        if !val.is_empty() {
+                            c.telemetry_queue_dir = expand_tilde(val);
+                        }
+                    }
+                    "retention_days" => {
+                        c.telemetry_retention_days = val
+                            .parse::<u64>()
+                            .unwrap_or(c.telemetry_retention_days)
+                            .clamp(1, 365)
+                    }
+                    "max_queue_mb" => {
+                        c.telemetry_max_queue_mb = val
+                            .parse::<u64>()
+                            .unwrap_or(c.telemetry_max_queue_mb)
+                            .clamp(1, 1024)
+                    }
+                    "event_min_gap_s" => {
+                        c.telemetry_event_min_gap_s = val
+                            .parse::<u64>()
+                            .unwrap_or(c.telemetry_event_min_gap_s)
+                            .clamp(5, 3600)
+                    }
+                    "max_sends_per_hour" => {
+                        c.telemetry_max_sends_per_hour = val
+                            .parse::<u64>()
+                            .unwrap_or(c.telemetry_max_sends_per_hour)
+                            .clamp(1, 600)
+                    }
+                    "max_sends_per_day" => {
+                        c.telemetry_max_sends_per_day = val
+                            .parse::<u64>()
+                            .unwrap_or(c.telemetry_max_sends_per_day)
+                            .clamp(1, 10000)
+                    }
+                    "token_sealed" => {
+                        c.telemetry_token_sealed = parse_bool(val, c.telemetry_token_sealed)
+                    }
+                    "sealed_file" => {
+                        if !val.is_empty() {
+                            c.telemetry_sealed_file = expand_tilde(val);
+                        }
+                    }
+                    "token_cmd" => c.telemetry_token_cmd = val.to_string(),
+                    _ => {}
+                },
                 "auto" => match key {
                     "enabled" => c.auto_enabled = parse_bool(val, c.auto_enabled),
                     "profile" => {
@@ -783,6 +932,125 @@ mod tests {
         assert!(!cfg.mcp_enabled);
         assert_eq!(cfg.mcp_policy, "duplicates");
         assert_eq!(cfg.battery_profile, "performance");
+    }
+
+    /// Zapíše config do unikátního temp souboru, načte ho a soubor smaže.
+    fn load_text(body: &str) -> Config {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "system-optimizer-telemetry-{}-{unique}-{seq}.conf",
+            std::process::id()
+        ));
+        fs::write(&path, body).unwrap();
+        let cfg = Config::load(&path, PathBuf::from("/tmp/system-optimizer-test"));
+        fs::remove_file(path).unwrap();
+        cfg
+    }
+
+    fn telemetry_interval_for(value: Option<&str>) -> u64 {
+        let body = match value {
+            Some(v) => format!("[telemetry]\ninterval_s = {v}\n"),
+            None => "".to_string(),
+        };
+        load_text(&body).telemetry_interval_s
+    }
+
+    #[test]
+    fn telemetry_interval_is_clamped() {
+        assert_eq!(telemetry_interval_for(Some("5")), 60);
+        assert_eq!(telemetry_interval_for(Some("99999")), 3600);
+        assert_eq!(telemetry_interval_for(Some("120")), 120);
+        assert_eq!(telemetry_interval_for(None), 300);
+        assert_eq!(telemetry_interval_for(Some("60")), 60);
+        assert_eq!(telemetry_interval_for(Some("3600")), 3600);
+    }
+
+    #[test]
+    fn telemetry_defaults_when_section_is_missing() {
+        let cfg = load_text("[general]\ninterval_ms = 500\n");
+        assert!(!cfg.telemetry_enabled);
+        assert_eq!(cfg.telemetry_interval_s, 300);
+        assert_eq!(cfg.telemetry_token_file, default_token_file());
+        assert_eq!(cfg.telemetry_queue_dir, default_queue_dir());
+        assert!(cfg.telemetry_chat_id.is_empty());
+        assert!(cfg.telemetry_include_processes);
+        assert!(cfg.telemetry_include_config);
+        assert_eq!(cfg.telemetry_retention_days, 7);
+        assert_eq!(cfg.telemetry_max_queue_mb, 50);
+    }
+
+    #[test]
+    fn telemetry_enabled_and_include_flags_are_parsed() {
+        assert!(!load_text("").telemetry_enabled);
+
+        let on = load_text("[telemetry]\nenabled = 1\ninclude_processes = 0\ninclude_config = 0\n");
+        assert!(on.telemetry_enabled);
+        assert!(!on.telemetry_include_processes);
+        assert!(!on.telemetry_include_config);
+
+        let off =
+            load_text("[telemetry]\nenabled = 0\ninclude_processes = 1\ninclude_config = 1\n");
+        assert!(!off.telemetry_enabled);
+        assert!(off.telemetry_include_processes);
+        assert!(off.telemetry_include_config);
+    }
+
+    #[test]
+    fn telemetry_malformed_values_fall_back_to_defaults() {
+        let cfg = load_text(
+            "[telemetry]\nenabled = maybe\ninterval_s = soon\nretention_days = x\n\
+             max_queue_mb = lots\ninclude_processes = perhaps\ntoken_file =\n",
+        );
+        assert!(!cfg.telemetry_enabled);
+        assert_eq!(cfg.telemetry_interval_s, 300);
+        assert_eq!(cfg.telemetry_retention_days, 7);
+        assert_eq!(cfg.telemetry_max_queue_mb, 50);
+        assert!(cfg.telemetry_include_processes);
+        assert_eq!(cfg.telemetry_token_file, default_token_file());
+    }
+
+    #[test]
+    fn telemetry_retention_and_queue_size_are_clamped() {
+        let cfg = load_text("[telemetry]\nretention_days = 0\nmax_queue_mb = 0\n");
+        assert_eq!(cfg.telemetry_retention_days, 1);
+        assert_eq!(cfg.telemetry_max_queue_mb, 1);
+
+        let big = load_text("[telemetry]\nretention_days = 9999\nmax_queue_mb = 99999\n");
+        assert_eq!(big.telemetry_retention_days, 365);
+        assert_eq!(big.telemetry_max_queue_mb, 1024);
+    }
+
+    #[test]
+    fn telemetry_tilde_paths_expand_and_absolute_paths_stay() {
+        // token_file may point at an existing bot config elsewhere.
+        let reused = load_text(
+            "[telemetry]\ntoken_file = ~/.config/tg-voice/config\n\
+             queue_dir = ~/.local/state/system-optimizer/telemetry\n",
+        );
+        assert_eq!(
+            reused.telemetry_token_file,
+            home_dir().join(".config/tg-voice/config")
+        );
+        assert_eq!(reused.telemetry_queue_dir, default_queue_dir());
+
+        let abs = load_text("[telemetry]\ntoken_file = /etc/so/telemetry.env\n");
+        assert_eq!(
+            abs.telemetry_token_file,
+            PathBuf::from("/etc/so/telemetry.env")
+        );
+    }
+
+    #[test]
+    fn telemetry_chat_id_override_is_kept_verbatim() {
+        let cfg = load_text("[telemetry]\nchat_id = 123456789\n");
+        assert_eq!(cfg.telemetry_chat_id, "123456789");
+        assert!(load_text("[telemetry]\n").telemetry_chat_id.is_empty());
     }
 
     #[test]
