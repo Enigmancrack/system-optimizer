@@ -11,15 +11,19 @@ collect anything about the person using it.
 
 ## Enabling and disabling
 
+Telemetry is **on by default** in the shipped config: install it, give it a bot token,
+and the machine starts reporting. Switch it off on a machine that should stay quiet —
+a development box, a shared laptop, a box whose reports you do not want:
+
 ```bash
 so telemetry status     # what is on, where the spool is, when it last sent
-so telemetry on         # writes `enabled = 1` into the [telemetry] section
-so telemetry off        # writes `enabled = 0`
+so telemetry off        # writes `enabled = 0` into the [telemetry] section
+so telemetry on         # writes `enabled = 1`
 ```
 
 `so telemetry on|off` rewrites that single line in place and leaves every comment and
-other setting untouched; deleting the whole `[telemetry]` section is also a way to
-return to defaults, where `enabled = 0`.
+other setting untouched; deleting the whole `[telemetry]` section returns to the
+defaults, and the default for `enabled` is `1`.
 
 With `enabled = 0` the daemon does nothing at all: no spool file, no directory, no
 `curl`. The rule is "off means zero".
@@ -28,7 +32,7 @@ With `enabled = 0` the daemon does nothing at all: no spool file, no directory, 
 
 | key | default | meaning |
 |---|---|---|
-| `enabled` | `0` | master switch; off means no network, no files |
+| `enabled` | `1` | master switch; `0` means no network, no spool, no file |
 | `interval_s` | `300` | heartbeat sample interval, clamped to 60–3600 |
 | `event_min_gap_s` | `30` | minimum spacing of activity-triggered messages, clamped to 5–3600 |
 | `max_sends_per_hour` | `30` | send budget per hour, clamped to 1–600 |

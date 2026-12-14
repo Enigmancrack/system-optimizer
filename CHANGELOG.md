@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers
 follow [Semantic Versioning](https://semver.org/).
 
+## [4.8.0] — 2026-12-14
+
+### Changed
+
+- Telemetry ships **enabled by default**: the `[telemetry]` block in `config/config.conf`
+  and the compiled defaults both say `enabled = 1`, so a freshly installed machine with a
+  bot token starts reporting without an extra step. A machine that should stay quiet opts
+  out with `so telemetry off` (which keeps every comment and the rest of the section
+  intact); `enabled = 0` still means no curl, no spool file, no directory. Documentation
+  now leads with the opt-out instead of the opt-in.
+
 ## [4.7.0] — 2026-12-14
 
 ### Added

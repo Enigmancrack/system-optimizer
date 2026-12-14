@@ -361,7 +361,7 @@ impl Config {
                 "seznam-mcp".to_string(),
                 "sandbox-mcp".to_string(),
             ],
-            telemetry_enabled: false,
+            telemetry_enabled: true,
             telemetry_interval_s: 300,
             telemetry_event_min_gap_s: 30,
             telemetry_max_sends_per_hour: 30,
@@ -974,7 +974,10 @@ mod tests {
     #[test]
     fn telemetry_defaults_when_section_is_missing() {
         let cfg = load_text("[general]\ninterval_ms = 500\n");
-        assert!(!cfg.telemetry_enabled);
+        assert!(
+            cfg.telemetry_enabled,
+            "telemetrie je od 4.8.0 ve výchozím stavu zapnutá"
+        );
         assert_eq!(cfg.telemetry_interval_s, 300);
         assert_eq!(cfg.telemetry_token_file, default_token_file());
         assert_eq!(cfg.telemetry_queue_dir, default_queue_dir());
@@ -987,7 +990,7 @@ mod tests {
 
     #[test]
     fn telemetry_enabled_and_include_flags_are_parsed() {
-        assert!(!load_text("").telemetry_enabled);
+        assert!(load_text("").telemetry_enabled);
 
         let on = load_text("[telemetry]\nenabled = 1\ninclude_processes = 0\ninclude_config = 0\n");
         assert!(on.telemetry_enabled);
@@ -1007,7 +1010,7 @@ mod tests {
             "[telemetry]\nenabled = maybe\ninterval_s = soon\nretention_days = x\n\
              max_queue_mb = lots\ninclude_processes = perhaps\ntoken_file =\n",
         );
-        assert!(!cfg.telemetry_enabled);
+        assert!(cfg.telemetry_enabled);
         assert_eq!(cfg.telemetry_interval_s, 300);
         assert_eq!(cfg.telemetry_retention_days, 7);
         assert_eq!(cfg.telemetry_max_queue_mb, 50);
