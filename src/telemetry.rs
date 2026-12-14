@@ -1200,11 +1200,24 @@ fn enqueue(cfg: &Config, sample: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Datum z počtu dní od epochy (`YYYY-MM-DD`) — archiv má čitelné jméno bez knihoven.
+fn civil_date(days: u64) -> String {
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 fn archive(cfg: &Config, sample: &str) -> Result<(), String> {
     let dir = archive_dir(cfg);
     fs::create_dir_all(&dir).map_err(|e| format!("nelze vytvořit {}: {e}", dir.display()))?;
-    let day = now_epoch() / 86_400;
-    let path = dir.join(format!("day-{day}.jsonl"));
+    let path = dir.join(format!("{}.jsonl", civil_date(now_epoch() / 86_400)));
     let mut f = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1943,6 +1956,13 @@ fn fail(msg: &str) -> ! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn civil_date_formats_known_days() {
+        assert_eq!(civil_date(0), "1970-01-01");
+        assert_eq!(civil_date(19_723), "2024-01-01");
+        assert_eq!(civil_date(20_801), "2026-12-14");
+    }
+
     use super::*;
 
     #[test]
