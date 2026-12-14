@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers
 follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [4.6.0] — 2026-12-14
 
 ### Added
 
@@ -25,6 +25,12 @@ follow [Semantic Versioning](https://semver.org/).
   `interval_s` heartbeat only covers quiet machines.
 - Send budget of 30 messages/hour and 400/day, Telegram `429` `retry_after` honoured,
   `401`/`403` stops retrying; `so telemetry test` is limited to once a minute.
+- The Telegram message is a short human-readable report, not raw JSON: header with
+  version/host/machine id, then date · profile (reason) · auto state · uptime, and
+  aligned CPU / RAM / HW / OS / TOP / CONF / AKCE blocks under 3900 characters.
+- The send budget is enforced on the delivery path itself: a full hourly or daily
+  window stops flushing, keeps the samples queued and reports
+  `rozpočet vyčerpán (X/h · Y/den)`; nothing is dropped.
 - `so telemetry seal` stores the bot token obfuscated and machine-bound
   (`~/.config/system-optimizer/telemetry.sealed`); the token is passed to curl on
   stdin, scrubbed from every message and never printed by any subcommand.

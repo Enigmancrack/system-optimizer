@@ -805,6 +805,23 @@ fn budget_allows(cfg: &Config, st: &State, now: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Kolik zpráv ještě smíme odeslat v tomto okně (0 = vyčerpáno).
+fn budget_left(cfg: &Config, st: &State, now: u64) -> u64 {
+    let hour = if now.saturating_sub(st.u64_of("hour_window").unwrap_or(0)) >= 3_600 {
+        0
+    } else {
+        st.u64_of("hour_count").unwrap_or(0)
+    };
+    let day = if now.saturating_sub(st.u64_of("day_window").unwrap_or(0)) >= 86_400 {
+        0
+    } else {
+        st.u64_of("day_count").unwrap_or(0)
+    };
+    cfg.telemetry_max_sends_per_hour
+        .saturating_sub(hour)
+        .min(cfg.telemetry_max_sends_per_day.saturating_sub(day))
+}
+
 fn bump_budget(st: &mut State, now: u64) {
     let hour_win = st.u64_of("hour_window").unwrap_or(0);
     if now.saturating_sub(hour_win) >= 3600 {
@@ -1214,11 +1231,20 @@ pub fn flush(cfg: &Config) -> FlushReport {
         return report;
     }
     for file in queue_files(cfg) {
+        if budget_left(cfg, &st, now_epoch()) == 0 {
+            report.skipped += 1;
+            report.reason = format!(
+                "rozpočet vyčerpán ({}/h · {}/den)",
+                cfg.telemetry_max_sends_per_hour, cfg.telemetry_max_sends_per_day
+            );
+            break;
+        }
         let sample = match fs::read_to_string(&file) {
             Ok(s) => s.trim().to_string(),
             Err(_) => continue,
         };
-        match send_text(cfg, &mut st, &sample) {
+        let message = render(&sample);
+        match send_text(cfg, &mut st, &message) {
             Ok(()) => {
                 report.sent += 1;
                 let _ = archive(cfg, &sample);
@@ -1338,6 +1364,194 @@ pub fn show_newest(cfg: &Config) -> Result<String, String> {
         }
     }
     Err("spool je prázdný — žádný vzorek se ještě neuložil".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Vzhled zprávy
+// ---------------------------------------------------------------------------
+
+/// Zkrátí hodnotu na `max` znaků bez rozbití UTF-8.
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Lokální čas vzorku (`date`), jinak UTC z epochy.
+fn stamp_local(ts: u64) -> String {
+    if let Ok(out) = Command::new("date")
+        .args(["-d", &format!("@{ts}"), "+%d.%m. %H:%M"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !text.is_empty() {
+                return text;
+            }
+        }
+    }
+    format!("{ts}")
+}
+
+fn uptime_text(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    if s >= 86_400 {
+        format!("{} d {} h", s / 86_400, (s % 86_400) / 3600)
+    } else if s >= 3_600 {
+        format!("{} h {} m", s / 3_600, (s % 3_600) / 60)
+    } else {
+        format!("{} min", s / 60)
+    }
+}
+
+fn num_text(v: Option<f64>) -> String {
+    match v {
+        Some(n) if n.fract().abs() < 0.05 => format!("{n:.0}"),
+        Some(n) => format!("{n:.1}"),
+        None => "—".to_string(),
+    }
+}
+
+/// Lidsky čitelná zpráva ze vzorku: hlavička stroje, pak jeden řádek na vrstvu.
+/// JSON zůstává ve spoolu; do Telegramu jde tenhle text.
+fn render(sample: &str) -> String {
+    let Some(v) = parse_json(sample) else {
+        return clip(sample, MAX_TEXT);
+    };
+    let g = |path: &str| v.text(path).unwrap_or_default();
+    let n = |path: &str| v.num(path);
+    let mut o = String::with_capacity(700);
+
+    o.push_str(&format!(
+        "🛠 system-optimizer {} · {} · ID {}\n",
+        g("identity.so_version"),
+        g("identity.hostname"),
+        g("identity.machine_id")
+    ));
+    let mut head = stamp_local(n("ts").unwrap_or(0.0) as u64);
+    if let Some(p) = v.text("perf.profile") {
+        head.push_str(&format!(" · profil {p}"));
+        if let Some(r) = v.text("perf.reason") {
+            if !r.is_empty() {
+                head.push_str(&format!(" ({})", clip(&r, 24)));
+            }
+        }
+    }
+    if let Some(a) = v.text("perf.auto") {
+        if !a.is_empty() && a != "off" {
+            head.push_str(&format!(" · auto {a}"));
+        }
+    }
+    if let Some(u) = n("uptime_s") {
+        head.push_str(&format!(" · běží {}", uptime_text(u)));
+    }
+    o.push_str(&head);
+    o.push('\n');
+
+    let mut cpu = format!(
+        "CPU  {} % · {} MHz",
+        num_text(n("perf.cpu_pct")),
+        num_text(n("perf.freq_mhz"))
+    );
+    if let Some(t) = n("perf.temp_c") {
+        cpu.push_str(&format!(" · {t:.0} °C"));
+    }
+    if let Some(gov) = v.text("perf.governor") {
+        if !gov.is_empty() {
+            cpu.push_str(&format!(" · {gov}"));
+        }
+    }
+    if let Some(epp) = v.text("perf.epp") {
+        if !epp.is_empty() {
+            cpu.push_str(&format!("/{epp}"));
+        }
+    }
+    o.push_str(&cpu);
+    o.push('\n');
+
+    let mut mem = format!("RAM  {} %", num_text(n("perf.mem_used_pct")));
+    if let Some(psi) = n("perf.psi_mem") {
+        mem.push_str(&format!(" · PSI mem {psi:.1}"));
+    }
+    if let Some(cores) = n("identity.cores") {
+        mem.push_str(&format!(
+            " · {}C/{}T",
+            num_text(Some(cores)),
+            num_text(n("identity.threads"))
+        ));
+    }
+    if let Some(mb) = n("identity.mem_mb") {
+        mem.push_str(&format!(" · {:.1} GB", mb / 1024.0));
+    }
+    o.push_str(&mem);
+    o.push('\n');
+
+    let cpu_model = g("identity.cpu");
+    if !cpu_model.is_empty() {
+        o.push_str(&format!("HW   {}\n", clip(&cpu_model, 64)));
+    }
+    let os = g("identity.os");
+    if !os.is_empty() {
+        o.push_str(&format!(
+            "OS   {} · {}\n",
+            clip(&os, 32),
+            clip(&g("identity.kernel"), 32)
+        ));
+    }
+
+    let top: Vec<String> = v
+        .items("top_cpu")
+        .iter()
+        .take(4)
+        .filter_map(|row| match row {
+            J::Arr(parts) if parts.len() >= 2 => {
+                let name = match &parts[0] {
+                    J::Str(s) => s.clone(),
+                    _ => String::new(),
+                };
+                let pct = match &parts[1] {
+                    J::Num(x) => *x,
+                    _ => 0.0,
+                };
+                if name.is_empty() {
+                    None
+                } else {
+                    Some(format!("{} {} %", clip(&name, 18), num_text(Some(pct))))
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    if !top.is_empty() {
+        o.push_str(&format!("TOP  {}\n", top.join(" · ")));
+    }
+
+    let mut conf = Vec::new();
+    if let Some(t) = n("config.temp_limit_c") {
+        conf.push(format!("teplota {t:.0} °C"));
+    }
+    if let (Some(a), Some(b)) = (n("config.auto_enter_pct"), n("config.auto_exit_pct")) {
+        conf.push(format!("auto {a:.0}/{b:.0} %"));
+    }
+    if let Some(w) = n("config.watchers") {
+        conf.push(format!("watchers {}", num_text(Some(w))));
+    }
+    if let Some(i) = n("config.telemetry_interval_s") {
+        conf.push(format!("heartbeat {} s", num_text(Some(i))));
+    }
+    if !conf.is_empty() {
+        o.push_str(&format!("CONF {}\n", conf.join(" · ")));
+    }
+
+    if let Some(last) = v.text("last_action") {
+        if !last.is_empty() {
+            o.push_str(&format!("AKCE {}\n", clip(&last, 180)));
+        }
+    }
+    clip(&o, MAX_TEXT)
 }
 
 fn pretty(json: &str) -> String {
@@ -1840,5 +2054,67 @@ mod tests {
         }
         assert!(is_owner_private(&loose));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn render_turns_a_sample_into_readable_lines() {
+        let sample = r#"{"ts":1797247711,"identity":{"machine_id":"7571","hostname":"Enigma",
+            "os":"Kali GNU/Linux Rolling","kernel":"7.2.15+kali-amd64","arch":"x86_64",
+            "cpu":"Intel(R) Core(TM) i5-8350U CPU @ 1.70GHz","cores":4,"threads":8,
+            "mem_mb":15839,"so_version":"4.5.3"},
+            "perf":{"profile":"eco","reason":"baterie","auto":"idle","ema_cpu":13.6,"ema_thread":0,
+            "cpu_pct":34.1,"freq_mhz":800,"temp_c":46,"governor":"powersave","epp":"power",
+            "mem_used_pct":96.5,"psi_mem":3.5,"load1":null},"uptime_s":7200,
+            "top_cpu":[["python x2",84.6],["qterminal",23.9],["Xorg",14.7]],
+            "last_action":"RAM optimizer: málo volné paměti",
+            "config":{"temp_limit_c":85,"auto_enter_pct":70,"auto_exit_pct":40,
+            "interval_s":0.5,"telemetry_interval_s":300,"watchers":4}}"#;
+        let text = render(sample);
+        assert!(
+            text.starts_with("🛠 system-optimizer 4.5.3 · Enigma · ID 7571"),
+            "{text}"
+        );
+        assert!(text.contains("profil eco (baterie)"), "{text}");
+        assert!(text.contains("běží 2 h 0 m"), "{text}");
+        assert!(
+            text.contains("CPU  34.1 % · 800 MHz · 46 °C · powersave/power"),
+            "{text}"
+        );
+        assert!(
+            text.contains("RAM  96.5 % · PSI mem 3.5 · 4C/8T · 15.5 GB"),
+            "{text}"
+        );
+        assert!(
+            text.contains("TOP  python x2 84.6 % · qterminal 23.9 % · Xorg 14.7 %"),
+            "{text}"
+        );
+        assert!(
+            text.contains("CONF teplota 85 °C · auto 70/40 % · watchers 4 · heartbeat 300 s"),
+            "{text}"
+        );
+        assert!(text.contains("AKCE RAM optimizer"), "{text}");
+        assert!(text.chars().count() <= MAX_TEXT);
+        println!("{text}");
+    }
+
+    #[test]
+    fn budget_left_counts_the_window() {
+        let mut cfg = Config::defaults(PathBuf::from("/tmp"));
+        cfg.telemetry_max_sends_per_hour = 30;
+        cfg.telemetry_max_sends_per_day = 400;
+        let mut st = State::default();
+        let now = 1_000_000u64;
+        assert_eq!(budget_left(&cfg, &st, now), 30);
+        st.set("hour_window", now);
+        st.set("hour_count", 29u64);
+        st.set("day_window", now);
+        st.set("day_count", 399u64);
+        assert_eq!(budget_left(&cfg, &st, now), 1);
+        st.set("hour_count", 30u64);
+        assert_eq!(budget_left(&cfg, &st, now), 0);
+        // nová hodina rozpočet nezvýší, dokud denní okno drží 399 odeslání
+        assert_eq!(budget_left(&cfg, &st, now + 3_601), 1);
+        // nový den = plný rozpočet
+        assert_eq!(budget_left(&cfg, &st, now + 86_401), 30);
     }
 }

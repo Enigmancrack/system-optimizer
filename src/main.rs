@@ -40,7 +40,7 @@ mod telemetry;
 use std::env;
 use std::path::PathBuf;
 
-pub const VERSION: &str = "4.5.3";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() {
     let args: Vec<String> = env::args().collect();
