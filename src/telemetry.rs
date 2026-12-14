@@ -1109,18 +1109,21 @@ enum SendErr {
     Fatal(String),
     /// Dočasná chyba (síť, curl).
     Transient(String),
+    /// Telegram odmítl HTML entity — zpráva se pošle znovu jako prostý text.
+    HtmlRejected(String),
 }
 
 /// Pošle jednu zprávu. Token jde do curl přes stdin (`--config -`), nikdy do argv.
-fn send_text(cfg: &Config, st: &mut State, text: &str) -> Result<(), SendErr> {
+fn send_text(cfg: &Config, st: &mut State, text: &str, html: bool) -> Result<(), SendErr> {
     let (token, chat) = credentials(cfg).map_err(SendErr::Fatal)?;
     let mut conf = String::with_capacity(text.len() + 256);
     conf.push_str("url = \"https://api.telegram.org/bot");
     conf.push_str(&token.replace('\\', "\\\\").replace('"', "\\\""));
     conf.push_str("/sendMessage\"\n");
     conf.push_str("request = \"POST\"\n");
+    let mode = if html { "&parse_mode=HTML" } else { "" };
     let body = format!(
-        "chat_id={}&disable_web_page_preview=true&text={}",
+        "chat_id={}&disable_web_page_preview=true{mode}&text={}",
         urlencode(&chat),
         urlencode(text)
     );
@@ -1179,6 +1182,9 @@ fn send_text(cfg: &Config, st: &mut State, text: &str) -> Result<(), SendErr> {
             BLOCKED_COOLDOWN_S,
             format!("403 {desc} — odblokuj bota v Telegramu a pošli mu /start"),
         )),
+        400 if html && desc.to_lowercase().contains("parse") => {
+            Err(SendErr::HtmlRejected(format!("Telegram 400: {desc}")))
+        }
         _ => Err(SendErr::Transient(format!("Telegram {code}: {desc}"))),
     }
 }
@@ -1214,16 +1220,87 @@ fn civil_date(days: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Kolik vzorků se vejde do jednoho archivu, než se zabalí.
+const ARCHIVE_LINES_PER_PART: usize = 200;
+
+fn gzip_file(path: &Path) -> Result<(), String> {
+    let status = Command::new("gzip")
+        .args(["-9", "-f"])
+        .arg(path)
+        .status()
+        .map_err(|e| format!("gzip se nespustil: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("gzip skončil chybou".to_string())
+    }
+}
+
+/// Zabalí staré a přeplněné archivy do `.jsonl.gz`; dnešní soubor zůstává čitelný.
+/// Vrací počet zabalených souborů. Běží jen při vzorkování, ne každý tick.
+fn compact_archive(cfg: &Config) -> usize {
+    let dir = archive_dir(cfg);
+    let today = civil_date(now_epoch() / 86_400);
+    let mut packed = 0usize;
+    let paths: Vec<PathBuf> = fs::read_dir(&dir)
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+        .unwrap_or_default();
+    let mut taken: Vec<String> = paths
+        .iter()
+        .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(String::from))
+        .collect();
+    taken.sort();
+    for path in paths {
+        if path.extension().map(|x| x != "jsonl").unwrap_or(true) {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let lines = fs::read_to_string(&path)
+            .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0);
+        if lines == 0 {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let old = stem != today;
+        if !old && lines < ARCHIVE_LINES_PER_PART {
+            continue;
+        }
+        // Součást s pořadovým číslem, aby se dnešní díly nepřepisovaly.
+        let part = (1..1000)
+            .map(|i| format!("{stem}-{i:02}.jsonl"))
+            .find(|name| !taken.contains(name) && !taken.contains(&format!("{name}.gz")));
+        let Some(part) = part else { continue };
+        let target = dir.join(&part);
+        if fs::rename(&path, &target).is_err() {
+            continue;
+        }
+        taken.push(part);
+        if gzip_file(&target).is_ok() {
+            packed += 1;
+        }
+    }
+    packed
+}
+
 fn archive(cfg: &Config, sample: &str) -> Result<(), String> {
     let dir = archive_dir(cfg);
     fs::create_dir_all(&dir).map_err(|e| format!("nelze vytvořit {}: {e}", dir.display()))?;
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
     let path = dir.join(format!("{}.jsonl", civil_date(now_epoch() / 86_400)));
     let mut f = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
         .map_err(|e| format!("nelze otevřít {}: {e}", path.display()))?;
-    writeln!(f, "{sample}").map_err(|e| format!("zápis archivu: {e}"))
+    writeln!(f, "{sample}").map_err(|e| format!("zápis archivu: {e}"))?;
+    // Archiv je pro čtení (operátor i asistent), tajemství v něm nejsou.
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
+    Ok(())
 }
 
 /// Odešle, co je ve frontě. Vrací počet odeslaných/neslaných.
@@ -1243,6 +1320,7 @@ pub fn flush(cfg: &Config) -> FlushReport {
         report.skipped = pending(cfg);
         return report;
     }
+    let hist = cpu_history(cfg, 8);
     for file in queue_files(cfg) {
         if budget_left(cfg, &st, now_epoch()) == 0 {
             report.skipped += 1;
@@ -1256,8 +1334,12 @@ pub fn flush(cfg: &Config) -> FlushReport {
             Ok(s) => s.trim().to_string(),
             Err(_) => continue,
         };
-        let message = render(&sample);
-        match send_text(cfg, &mut st, &message) {
+        let message = render_html(&sample, &hist);
+        let sent = match send_text(cfg, &mut st, &message, true) {
+            Err(SendErr::HtmlRejected(_)) => send_text(cfg, &mut st, &render(&sample), false),
+            other => other,
+        };
+        match sent {
             Ok(()) => {
                 report.sent += 1;
                 let _ = archive(cfg, &sample);
@@ -1280,7 +1362,7 @@ pub fn flush(cfg: &Config) -> FlushReport {
                 report.failed += 1;
                 break;
             }
-            Err(SendErr::Transient(reason)) => {
+            Err(SendErr::Transient(reason)) | Err(SendErr::HtmlRejected(reason)) => {
                 st.set("last_error", reason.clone());
                 report.reason = reason;
                 report.failed += 1;
@@ -1364,7 +1446,7 @@ pub fn show_newest(cfg: &Config) -> Result<String, String> {
     files.sort();
     if let Some(last) = files.pop() {
         let text = fs::read_to_string(&last).map_err(|e| e.to_string())?;
-        return Ok(pretty(&text));
+        return Ok(format!("{}\n\n{}", render(&text), pretty(&text)));
     }
     let mut archived: Vec<PathBuf> = fs::read_dir(archive_dir(cfg))
         .map(|rd| rd.flatten().map(|e| e.path()).collect())
@@ -1373,7 +1455,7 @@ pub fn show_newest(cfg: &Config) -> Result<String, String> {
     if let Some(last) = archived.pop() {
         let text = fs::read_to_string(&last).map_err(|e| e.to_string())?;
         if let Some(line) = text.lines().last() {
-            return Ok(pretty(line));
+            return Ok(format!("{}\n\n{}", render(line), pretty(line)));
         }
     }
     Err("spool je prázdný — žádný vzorek se ještě neuložil".to_string())
@@ -1430,6 +1512,233 @@ fn num_text(v: Option<f64>) -> String {
 
 /// Lidsky čitelná zpráva ze vzorku: hlavička stroje, pak jeden řádek na vrstvu.
 /// JSON zůstává ve spoolu; do Telegramu jde tenhle text.
+fn bar(pct: f64, width: usize) -> String {
+    let filled = ((pct.clamp(0.0, 100.0) / 100.0) * width as f64).round() as usize;
+    let filled = filled.min(width);
+    let mut s = String::with_capacity(width * 3);
+    for i in 0..width {
+        s.push(if i < filled { '█' } else { '░' });
+    }
+    s
+}
+
+fn spark(vals: &[f64]) -> String {
+    const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    vals.iter()
+        .map(|v| LEVELS[((v.clamp(0.0, 100.0) / 100.0 * 7.0).round() as usize).min(7)])
+        .collect()
+}
+
+fn temp_face(t: f64) -> &'static str {
+    if t >= 80.0 {
+        "🔴"
+    } else if t >= 65.0 {
+        "🟡"
+    } else {
+        "🟢"
+    }
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Historie CPU v procentech: poslední záznamy z nejnovějšího archivu a fronty.
+fn cpu_history(cfg: &Config, limit: usize) -> Vec<f64> {
+    let mut vals: Vec<f64> = Vec::new();
+    let mut files: Vec<PathBuf> = fs::read_dir(archive_dir(cfg))
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+        .unwrap_or_default();
+    files.sort();
+    if let Some(newest) = files.last() {
+        if let Ok(text) = fs::read_to_string(newest) {
+            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+            for line in lines.iter().rev().take(limit).rev() {
+                if let Some(v) = parse_json(line).and_then(|j| j.num("perf.cpu_pct")) {
+                    vals.push(v);
+                }
+            }
+        }
+    }
+    for f in queue_files(cfg).iter().rev().take(limit) {
+        if let Some(v) = read_file(f).and_then(|t| parse_json(&t)?.num("perf.cpu_pct")) {
+            vals.push(v);
+        }
+    }
+    if vals.len() > limit {
+        let cut = vals.len() - limit;
+        vals.drain(0..cut);
+    }
+    vals
+}
+
+/// Grafická podoba vzorku pro Telegram (`parse_mode=HTML`): gauge, sparkline, žebříček.
+fn render_html(sample: &str, hist: &[f64]) -> String {
+    let Some(v) = parse_json(sample) else {
+        return html_escape(&clip(sample, MAX_TEXT));
+    };
+    let g = |path: &str| v.text(path).unwrap_or_default();
+    let n = |path: &str| v.num(path);
+    let mut o = String::with_capacity(1200);
+
+    o.push_str(&format!(
+        "🛠 <b>{}</b> · ID <code>{}</code> · v{}\n",
+        html_escape(&clip(&g("identity.hostname"), 24)),
+        html_escape(&clip(&g("identity.machine_id"), 8)),
+        html_escape(&clip(&g("identity.so_version"), 12))
+    ));
+
+    let mut head = format!("🕒 {}", stamp_local(n("ts").unwrap_or(0.0) as u64));
+    if let Some(p) = v.text("perf.profile") {
+        head.push_str(&format!(" · ⚙️ <b>{}</b>", html_escape(&clip(&p, 16))));
+        if let Some(r) = v.text("perf.reason") {
+            if !r.is_empty() {
+                head.push_str(&format!(" — {}", html_escape(&clip(&r, 28))));
+            }
+        }
+    }
+    o.push_str(&head);
+    o.push('\n');
+
+    let mut state = String::from("🔄");
+    match v.text("perf.auto") {
+        Some(a) if !a.is_empty() && a != "off" => {
+            state.push_str(&format!(" auto <b>{}</b>", html_escape(&a)))
+        }
+        _ => state.push_str(" auto vyp"),
+    }
+    if let Some(u) = n("uptime_s") {
+        state.push_str(&format!(" · ⏱ {}", uptime_text(u)));
+    }
+    o.push_str(&state);
+    o.push_str("\n\n");
+
+    let cpu_pct = n("perf.cpu_pct").unwrap_or(0.0);
+    let temp = n("perf.temp_c");
+    o.push_str(&format!(
+        "<b>CPU</b> {} <b>{}</b> %{}\n",
+        bar(cpu_pct, 12),
+        num_text(Some(cpu_pct)),
+        temp.map(|t| format!(" {}", temp_face(t)))
+            .unwrap_or_default()
+    ));
+    let mut cpu_line = vec![format!("{} MHz", num_text(n("perf.freq_mhz")))];
+    if let Some(t) = temp {
+        cpu_line.push(format!("{t:.0} °C"));
+    }
+    if let Some(pw) = n("perf.pkg_w") {
+        cpu_line.push(format!("{pw:.0} W"));
+    }
+    let gov = g("perf.governor");
+    if !gov.is_empty() {
+        let epp = g("perf.epp");
+        cpu_line.push(if epp.is_empty() {
+            gov
+        } else {
+            format!("{gov}/{epp}")
+        });
+    }
+    o.push_str(&format!(
+        "<code>{}</code>\n",
+        html_escape(&clip(&cpu_line.join(" · "), 96))
+    ));
+    if hist.len() >= 2 {
+        o.push_str(&format!("📈 <code>{}</code>\n", spark(hist)));
+    }
+
+    let mem_pct = n("perf.mem_used_pct").unwrap_or(0.0);
+    o.push_str(&format!(
+        "\n<b>RAM</b> {} <b>{}</b> %\n",
+        bar(mem_pct, 12),
+        num_text(Some(mem_pct))
+    ));
+    let mut mem_line: Vec<String> = Vec::new();
+    if let Some(mb) = n("identity.mem_mb") {
+        mem_line.push(format!(
+            "{:.1} / {:.1} GB",
+            mb * mem_pct / 100.0 / 1024.0,
+            mb / 1024.0
+        ));
+    }
+    if let Some(p) = n("perf.psi_mem") {
+        mem_line.push(format!("PSI {p:.1}"));
+    }
+    if let Some(l) = n("perf.load1") {
+        mem_line.push(format!("load {l:.2}"));
+    }
+    o.push_str(&format!(
+        "<code>{}</code>\n",
+        html_escape(&mem_line.join(" · "))
+    ));
+
+    let rows: Vec<(String, f64)> = v
+        .items("top_cpu")
+        .iter()
+        .take(4)
+        .filter_map(|row| match row {
+            J::Arr(parts) if parts.len() >= 2 => {
+                let name = match &parts[0] {
+                    J::Str(s) => s.clone(),
+                    _ => return None,
+                };
+                let pct = match &parts[1] {
+                    J::Num(x) => *x,
+                    _ => 0.0,
+                };
+                if name.is_empty() {
+                    None
+                } else {
+                    Some((name, pct))
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    if !rows.is_empty() {
+        let max = rows.iter().fold(1.0_f64, |m, r| m.max(r.1));
+        o.push_str("\n<b>TOP</b>\n");
+        for (name, pct) in &rows {
+            let label = clip(name, 16);
+            let pad = 16usize.saturating_sub(label.chars().count());
+            o.push_str(&format!(
+                "<code>{}{}</code> {} <b>{}</b> %\n",
+                html_escape(&label),
+                " ".repeat(pad),
+                bar((pct / max) * 100.0, 8),
+                num_text(Some(*pct))
+            ));
+        }
+    }
+
+    let mut conf: Vec<String> = Vec::new();
+    if let Some(t) = n("config.temp_limit_c") {
+        conf.push(format!("teplota {t:.0} °C"));
+    }
+    if let (Some(a), Some(b)) = (n("config.auto_enter_pct"), n("config.auto_exit_pct")) {
+        conf.push(format!("auto {a:.0}/{b:.0} %"));
+    }
+    if let Some(w) = n("config.watchers") {
+        conf.push(format!("watchers {}", num_text(Some(w))));
+    }
+    if let Some(i) = n("config.telemetry_interval_s") {
+        conf.push(format!("heartbeat {} s", num_text(Some(i))));
+    }
+    if !conf.is_empty() {
+        o.push_str(&format!(
+            "\n⚙️ <code>{}</code>\n",
+            html_escape(&conf.join(" · "))
+        ));
+    }
+    if let Some(last) = v.text("last_action") {
+        if !last.is_empty() {
+            o.push_str(&format!("📝 {}\n", html_escape(&clip(&last, 180))));
+        }
+    }
+    clip(&o, MAX_TEXT)
+}
+
 fn render(sample: &str) -> String {
     let Some(v) = parse_json(sample) else {
         return clip(sample, MAX_TEXT);
@@ -1677,7 +1986,7 @@ pub fn test_message(cfg: &Config) -> Result<String, String> {
         hostname(),
         os_pretty()
     );
-    send_text(cfg, &mut st, &text).map_err(|e| match e {
+    send_text(cfg, &mut st, &text, false).map_err(|e| match e {
         SendErr::Fatal(s) => {
             st.set("token_state", "unusable");
             s
@@ -1686,7 +1995,7 @@ pub fn test_message(cfg: &Config) -> Result<String, String> {
             st.set("retry_after_until", now + w);
             format!("{why} · pauza {w} s")
         }
-        SendErr::Transient(s) => s,
+        SendErr::Transient(s) | SendErr::HtmlRejected(s) => s,
     })?;
     st.set("last_test", now);
     st.save(&path)?;
@@ -1748,6 +2057,7 @@ pub fn tick(cfg: &Config) -> Option<String> {
             }
         }
         let _ = prune(cfg);
+        let _ = compact_archive(cfg);
     }
     let _ = st.save(&path);
     msg
@@ -1791,7 +2101,7 @@ fn flush_with(cfg: &Config, st: &mut State) -> FlushReport {
             Ok(s) => s.trim().to_string(),
             Err(_) => continue,
         };
-        match send_text(cfg, st, &sample) {
+        match send_text(cfg, st, &sample, false) {
             Ok(()) => {
                 report.sent += 1;
                 let _ = archive(cfg, &sample);
@@ -1814,7 +2124,7 @@ fn flush_with(cfg: &Config, st: &mut State) -> FlushReport {
                 report.failed += 1;
                 break;
             }
-            Err(SendErr::Transient(reason)) => {
+            Err(SendErr::Transient(reason)) | Err(SendErr::HtmlRejected(reason)) => {
                 st.set("last_error", reason.clone());
                 report.reason = reason;
                 report.failed += 1;
@@ -2115,6 +2425,68 @@ mod tests {
         assert!(text.contains("AKCE RAM optimizer"), "{text}");
         assert!(text.chars().count() <= MAX_TEXT);
         println!("{text}");
+    }
+
+    #[test]
+    fn bars_sparklines_and_html_rendering() {
+        assert_eq!(bar(0.0, 4), "░░░░");
+        assert_eq!(bar(100.0, 4), "████");
+        assert_eq!(bar(50.0, 4), "██░░");
+        assert_eq!(bar(140.0, 3), "███");
+        assert_eq!(spark(&[0.0, 100.0]), "▁█");
+        assert_eq!(spark(&[50.0]).chars().count(), 1);
+        assert_eq!(temp_face(50.0), "🟢");
+        assert_eq!(temp_face(70.0), "🟡");
+        assert_eq!(temp_face(90.0), "🔴");
+        assert_eq!(html_escape("a<b>&c"), "a&lt;b&gt;&amp;c");
+
+        let sample = r#"{"identity":{"machine_id":"7571","hostname":"Enigma","so_version":"4.7.0",
+            "mem_mb":15839},"perf":{"profile":"performance","reason":"drží: steam","auto":"active",
+            "cpu_pct":68,"freq_mhz":2400,"temp_c":72,"pkg_w":35,"governor":"powersave",
+            "epp":"balance_performance","mem_used_pct":62,"psi_mem":1.5,"load1":2.1},
+            "ts":1797248684,"uptime_s":11520,
+            "top_cpu":[["steam",31.5],["bash",2.0]],
+            "last_action":"profil: performance (drží: steam)",
+            "config":{"temp_limit_c":85,"auto_enter_pct":70,"auto_exit_pct":40,
+            "telemetry_interval_s":300,"watchers":12}}"#;
+        let text = render_html(sample, &[10.0, 40.0, 68.0]);
+        assert!(text.contains("<b>Enigma</b>"), "{text}");
+        assert!(
+            text.contains("⚙️ <b>performance</b> — drží: steam"),
+            "{text}"
+        );
+        assert!(text.contains("auto <b>active</b>"), "{text}");
+        assert!(text.contains("████████░░░░"), "{text}");
+        assert!(text.contains("🟡"), "{text}");
+        assert!(text.contains("📈 <code>"), "{text}");
+        assert!(text.contains("<b>TOP</b>"), "{text}");
+        assert!(text.contains("heartbeat 300 s"), "{text}");
+        assert!(text.chars().count() <= MAX_TEXT);
+        println!("{text}");
+    }
+
+    #[test]
+    fn compact_archive_gzips_old_parts() {
+        let root = std::env::temp_dir().join(format!("so-telemetry-gz-{}", std::process::id()));
+        let dir = root.join("archive");
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::defaults(PathBuf::from("/tmp"));
+        cfg.telemetry_queue_dir = root.clone();
+        let old = dir.join("2020-01-01.jsonl");
+        fs::write(&old, "{\"a\":1}\n{\"a\":2}\n").unwrap();
+        let today = dir.join(format!("{}.jsonl", civil_date(now_epoch() / 86_400)));
+        fs::write(&today, "{\"b\":1}\n").unwrap();
+
+        let packed = compact_archive(&cfg);
+        assert_eq!(packed, 1, "jen starý archiv se balí");
+        assert!(!old.exists(), "starý .jsonl má zmizet");
+        assert!(
+            dir.join("2020-01-01-01.jsonl.gz").exists(),
+            "má vzniknout .gz"
+        );
+        assert!(today.exists(), "dnešní malý soubor zůstává čitelný");
+
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -115,17 +115,24 @@ logged.
 
 ```
 <queue_dir>/
-  machine.id              # 4-digit identity, 0644
-  state                   # counters, last send, last error (no secrets)
-  queue/<ts>-<pid>.json   # samples waiting to go out
-  archive/YYYY-MM-DD.jsonl# what was actually delivered
+  machine.id                # 4-digit identity, 0644
+  state                     # counters, last send, last error (no secrets)
+  queue/<ts>-<pid>.json     # samples waiting to go out
+  archive/YYYY-MM-DD.jsonl  # today's delivered samples (0644, plain JSONL)
+  archive/YYYY-MM-DD-NN.jsonl.gz  # packed parts: >200 samples or an older day
 ```
 
 Samples are kept on disk before sending, so a network outage loses nothing: the queue
-is retried on the next pass. Retention drops queue and archive files older than
-`retention_days`, and the total is capped at `max_queue_mb` by deleting the oldest
-first. Archived samples are plain JSONL — `so telemetry export` copies the spool into a
-file for analysis.
+is retried on the next pass. Delivery appends the sample to today's archive file; as soon
+as a file holds 200 samples, or a file is no longer today's, it is packed with
+`gzip -9` into a numbered part (`2026-12-14-01.jsonl.gz`), so a month of reports stays a
+handful of files that `zcat` / `zgrep` can still read. Retention drops queue and archive
+files older than `retention_days`, and the total is capped at `max_queue_mb` by deleting
+the oldest first.
+
+The archive is deliberately readable (files 0644, directory 0755): it holds machine
+numbers, not secrets, and reading it locally is the point — `so telemetry export` dumps
+queue and archive into one JSONL file, `zcat archive/*.gz` works without any tooling.
 
 Under a systemd setup the daemon runs as root, so the live paths are typically
 `/var/lib/system-optimizer/telemetry` (queue, set by `queue_dir`) and

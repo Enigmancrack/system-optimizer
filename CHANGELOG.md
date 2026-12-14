@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers
 follow [Semantic Versioning](https://semver.org/).
 
+## [4.7.0] — 2026-12-14
+
+### Added
+
+- The Telegram report is graphical instead of a wall of numbers: `█░` gauges for CPU and
+  memory, a `▁▂▃▄▅▆▇█` sparkline of the last eight CPU samples from the archive, a `TOP`
+  leaderboard with bars scaled to the busiest process, and a temperature face
+  (🟢/🟡/🔴 at 65 °C and 80 °C). Sections are bold headings rendered with
+  `parse_mode=HTML`, and the message stays under 3900 characters.
+- `so telemetry show` prints the newest sample as the rendered report followed by pretty
+  JSON, so a terminal shows what the chat received.
+- The archive keeps itself small and readable: after 200 samples, or as soon as a file is
+  no longer today's, it is packed to `archive/<date>-NN.jsonl.gz` (via `gzip -9`), so a
+  month of reports is a couple of files. Archive files are 0644 and the directory 0755 —
+  they carry no secrets and are meant to be read locally.
+
 ## [4.6.1] — 2026-12-14
 
 ### Fixed
