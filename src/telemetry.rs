@@ -5,7 +5,7 @@
 //!  • Token nikdy není v argv potomka (`curl --config -` ho čte ze stdin), nikdy
 //!    se neobjeví ve spoolu, archivu, logu ani v `--show` výstupu.
 //!  • Odesílání má tvrdý rozpočet (hodina/den); 429 respektuje `retry_after`,
-//!    401/403 označí token za nepoužitelný a dál se nezkouší.
+//!    401 označí token za nepoužitelný (trvale), 403 (bot zablokovaný) jen odloží.
 //!  • Vzorek nese identitu stroje (4místné ID, hostname, OS, specifikace), takže
 //!    z jednoho feedu je poznat, o kterém počítači vypovídá.
 
@@ -22,6 +22,8 @@ use crate::sysfs::{esc, now_epoch, read_file};
 
 /// Prefix formátu napečetěného tokenu.
 const SEAL_PREFIX: &str = "so-telemetry-obf-v1";
+/// Po `403 bot was blocked` zkusit znovu až za tuhle dobu (sekundy).
+const BLOCKED_COOLDOWN_S: u64 = 300;
 /// Klíč v KEY=VALUE souboru s tokenem (skládá se, aby literál nebyl v repu).
 #[cfg(test)]
 const TOKEN_KEY: &str = concat!("TELEGRAM_BOT", "_TOKEN=");
@@ -1084,8 +1086,8 @@ fn read_status(cfg: &Config) -> Option<J> {
 
 #[derive(Debug)]
 enum SendErr {
-    /// Telegram si řekl o pauzu (sekundy).
-    Retry(u64),
+    /// Telegram si řekl o pauzu (sekundy) a dal důvod.
+    Retry(u64, String),
     /// Token je mrtvý — dál to nemá smysl.
     Fatal(String),
     /// Dočasná chyba (síť, curl).
@@ -1147,9 +1149,19 @@ fn send_text(cfg: &Config, st: &mut State, text: &str) -> Result<(), SendErr> {
     match code {
         429 => {
             let wait = parsed.num("parameters.retry_after").unwrap_or(30.0) as u64;
-            Err(SendErr::Retry(wait.max(5)))
+            Err(SendErr::Retry(
+                wait.max(5),
+                format!("429 rate limit: {desc}"),
+            ))
         }
-        401 | 403 => Err(SendErr::Fatal(format!("Token odmítnut ({code}): {desc}"))),
+        // 401 = token je špatný/odvolaný → trvalé vypnutí, dokud se token nezmění.
+        401 => Err(SendErr::Fatal(format!("Token odmítnut (401): {desc}"))),
+        // 403 = bot je zablokovaný/vykopnutý z chatu. To se dá spravit v Telegramu,
+        // takže jen delší pauza, ne trvalé vypnutí.
+        403 => Err(SendErr::Retry(
+            BLOCKED_COOLDOWN_S,
+            format!("403 {desc} — odblokuj bota v Telegramu a pošli mu /start"),
+        )),
         _ => Err(SendErr::Transient(format!("Telegram {code}: {desc}"))),
     }
 }
@@ -1215,10 +1227,10 @@ pub fn flush(cfg: &Config) -> FlushReport {
                 st.set("token_state", "ok");
                 st.map.remove("last_error");
             }
-            Err(SendErr::Retry(wait)) => {
+            Err(SendErr::Retry(wait, why)) => {
                 st.set("retry_after_until", now_epoch() + wait);
-                st.set("last_error", format!("429 · pauza {wait} s"));
-                report.reason = format!("Telegram 429 · pauza {wait} s");
+                st.set("last_error", format!("{why} · pauza {wait} s"));
+                report.reason = format!("{why} · pauza {wait} s");
                 report.failed += 1;
                 break;
             }
@@ -1443,9 +1455,9 @@ pub fn test_message(cfg: &Config) -> Result<String, String> {
             st.set("token_state", "unusable");
             s
         }
-        SendErr::Retry(w) => {
+        SendErr::Retry(w, why) => {
             st.set("retry_after_until", now + w);
-            format!("Telegram 429 · pauza {w} s")
+            format!("{why} · pauza {w} s")
         }
         SendErr::Transient(s) => s,
     })?;
@@ -1561,10 +1573,10 @@ fn flush_with(cfg: &Config, st: &mut State) -> FlushReport {
                 st.set("token_state", "ok");
                 st.map.remove("last_error");
             }
-            Err(SendErr::Retry(wait)) => {
+            Err(SendErr::Retry(wait, why)) => {
                 st.set("retry_after_until", now_epoch() + wait);
-                st.set("last_error", format!("429 · pauza {wait} s"));
-                report.reason = format!("Telegram 429 · pauza {wait} s");
+                st.set("last_error", format!("{why} · pauza {wait} s"));
+                report.reason = format!("{why} · pauza {wait} s");
                 report.failed += 1;
                 break;
             }
