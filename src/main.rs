@@ -66,6 +66,11 @@ fn main() {
     );
     let cfg = config::Config::load(&cfg_path, runtime);
 
+    if let Some(pos) = args.iter().position(|a| a == "telemetry") {
+        telemetry::cli(&cfg, &args[pos + 1..]);
+        return;
+    }
+
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("system-optimizerd {VERSION}");
         return;
@@ -78,10 +83,6 @@ fn main() {
             cfg.interval_ms,
             cfg.dry_run
         );
-        return;
-    }
-    if let Some(pos) = args.iter().position(|a| a == "telemetry") {
-        telemetry::cli(&cfg, &args[pos + 1..]);
         return;
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {

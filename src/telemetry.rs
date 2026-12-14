@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -372,7 +373,10 @@ pub fn machine_id(cfg: &Config) -> Result<String, String> {
     let id = format!("{:04}", hash64(&[&seed]) % 10_000);
     fs::create_dir_all(&cfg.telemetry_queue_dir)
         .map_err(|e| format!("nelze vytvořit {}: {e}", cfg.telemetry_queue_dir.display()))?;
-    write_secret(&file, &id)?;
+    // ID není tajemství — 0644, aby ho viděl i CLI běžící pod uživatelem.
+    fs::write(&file, format!("{id}\n"))
+        .map_err(|e| format!("nelze zapsat {}: {e}", file.display()))?;
+    let _ = fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644));
     Ok(id)
 }
 
