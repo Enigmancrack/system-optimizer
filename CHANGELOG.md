@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers
 follow [Semantic Versioning](https://semver.org/).
 
+## [4.6.1] — 2026-12-14
+
+### Fixed
+
+- The delivery archive is named by date (`archive/2026-12-14.jsonl`) instead of a raw
+  day counter (`day-20801.jsonl`), so a spool directory can be read without arithmetic.
+- `docs/TELEMETRY.md` is the full reference again: key table, sample shape, identity,
+  activity, spool layout, sealing, transport, budget and commands.
+
 ## [4.6.0] — 2026-12-14
 
 ### Added
