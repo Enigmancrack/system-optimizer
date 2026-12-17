@@ -353,124 +353,124 @@ impl Sampler {
             m.top_mem = self.cached_top_mem.clone();
         }
         if heavy {
-        self.last_proc_scan = Some(now);
-        self.procs = scan_procs(&mut self.proc_names);
-        // Agregace podle jména: 3× stockfish = jedna řádka "stockfish ×3".
-        let mut cpu_agg: HashMap<String, (f64, u32)> = HashMap::new();
-        let mut mem_agg: HashMap<String, (u64, u32)> = HashMap::new();
-        let mut max_thread = 0.0f64;
-        let mut max_thread_pid = 0i32;
-        let mut max_thread_name = String::new();
-        let mut thread_ticks_now: HashMap<(i32, u64), u64> = HashMap::new();
-        for p in self.procs.iter_mut() {
-            if p.rss_kb == 0 || p.name.starts_with('[') {
-                continue;
-            }
-            if p.rss_kb >= 10240 {
-                let e = mem_agg.entry(p.name.clone()).or_insert((0, 0));
-                e.0 += p.rss_kb;
-                e.1 += 1;
-            }
-            if let Some(prev) = self.prev_proc_ticks.get(&p.pid) {
-                let pct = p.ticks.saturating_sub(*prev) as f64 / proc_dt; // ticks/s ≈ % jednoho jádra
-                p.cpu_pct = round1(pct);
-                if pct >= 0.5 {
-                    let e = cpu_agg.entry(p.name.clone()).or_insert((0.0, 0));
-                    e.0 += pct;
+            self.last_proc_scan = Some(now);
+            self.procs = scan_procs(&mut self.proc_names);
+            // Agregace podle jména: 3× stockfish = jedna řádka "stockfish ×3".
+            let mut cpu_agg: HashMap<String, (f64, u32)> = HashMap::new();
+            let mut mem_agg: HashMap<String, (u64, u32)> = HashMap::new();
+            let mut max_thread = 0.0f64;
+            let mut max_thread_pid = 0i32;
+            let mut max_thread_name = String::new();
+            let mut thread_ticks_now: HashMap<(i32, u64), u64> = HashMap::new();
+            for p in self.procs.iter_mut() {
+                if p.rss_kb == 0 || p.name.starts_with('[') {
+                    continue;
+                }
+                if p.rss_kb >= 10240 {
+                    let e = mem_agg.entry(p.name.clone()).or_insert((0, 0));
+                    e.0 += p.rss_kb;
                     e.1 += 1;
                 }
-                // Nejtíživější VLÁKNO: jediné vlákno na 100 % = skutečná
-                // single-thread zátěž. Součet procesu (300 % u 4 vláken)
-                // by boost zapínal i u běžného multi-thread šumu.
-                if pct >= 20.0 {
-                    for (tid, ticks) in thread_ticks(p.pid) {
-                        let prev = self
-                            .prev_thread
-                            .get(&(p.pid, tid))
-                            .copied()
-                            .unwrap_or(ticks);
-                        let tp = ticks.saturating_sub(prev) as f64 / proc_dt;
-                        if tp > max_thread {
-                            max_thread = tp;
-                            max_thread_pid = p.pid;
-                            max_thread_name = p.name.clone();
+                if let Some(prev) = self.prev_proc_ticks.get(&p.pid) {
+                    let pct = p.ticks.saturating_sub(*prev) as f64 / proc_dt; // ticks/s ≈ % jednoho jádra
+                    p.cpu_pct = round1(pct);
+                    if pct >= 0.5 {
+                        let e = cpu_agg.entry(p.name.clone()).or_insert((0.0, 0));
+                        e.0 += pct;
+                        e.1 += 1;
+                    }
+                    // Nejtíživější VLÁKNO: jediné vlákno na 100 % = skutečná
+                    // single-thread zátěž. Součet procesu (300 % u 4 vláken)
+                    // by boost zapínal i u běžného multi-thread šumu.
+                    if pct >= 20.0 {
+                        for (tid, ticks) in thread_ticks(p.pid) {
+                            let prev = self
+                                .prev_thread
+                                .get(&(p.pid, tid))
+                                .copied()
+                                .unwrap_or(ticks);
+                            let tp = ticks.saturating_sub(prev) as f64 / proc_dt;
+                            if tp > max_thread {
+                                max_thread = tp;
+                                max_thread_pid = p.pid;
+                                max_thread_name = p.name.clone();
+                            }
+                            thread_ticks_now.insert((p.pid, tid), ticks);
                         }
-                        thread_ticks_now.insert((p.pid, tid), ticks);
                     }
                 }
             }
-        }
-        self.prev_thread = thread_ticks_now;
-        m.max_thread_pct = round1(max_thread);
-        m.max_thread_pid = max_thread_pid;
-        m.max_thread_name = max_thread_name;
-        let label = |n: &str, c: u32| {
-            if c > 1 {
-                format!("{n} x{c}")
-            } else {
-                n.to_string()
-            }
-        };
-        let mut cpu_list: Vec<(String, f64)> = cpu_agg
-            .iter()
-            .map(|(n, (v, c))| (label(n, *c), round1(*v)))
-            .collect();
-        cpu_list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        cpu_list.truncate(5);
-        m.top_cpu = cpu_list;
-
-        let mut mem_list: Vec<(String, u64)> = mem_agg
-            .iter()
-            .map(|(n, (v, c))| (label(n, *c), *v))
-            .collect();
-        mem_list.sort_by(|a, b| b.1.cmp(&a.1));
-        mem_list.truncate(5);
-        m.top_mem = mem_list;
-
-        // TOP SWAP: VmSwap z /proc/<pid>/status je dražší, stačí jednou za ~10 s.
-        let swap_due = self
-            .last_swap_scan
-            .map(|t| t.elapsed() >= Duration::from_secs(10))
-            .unwrap_or(true);
-        if swap_due {
-            self.last_swap_scan = Some(now);
-            let mut swap_agg: HashMap<String, (u64, u32)> = HashMap::new();
-            for p in &self.procs {
-                if p.name.starts_with('[') {
-                    continue;
+            self.prev_thread = thread_ticks_now;
+            m.max_thread_pct = round1(max_thread);
+            m.max_thread_pid = max_thread_pid;
+            m.max_thread_name = max_thread_name;
+            let label = |n: &str, c: u32| {
+                if c > 1 {
+                    format!("{n} x{c}")
+                } else {
+                    n.to_string()
                 }
-                let kb = fs::read_to_string(format!("/proc/{}/status", p.pid))
-                    .ok()
-                    .and_then(|st| {
-                        st.lines()
-                            .find_map(|l| l.strip_prefix("VmSwap:"))
-                            .and_then(|v| {
-                                v.split_whitespace()
-                                    .next()
-                                    .and_then(|x| x.parse::<u64>().ok())
-                            })
-                    })
-                    .unwrap_or(0);
-                if kb >= 10240 {
-                    let e = swap_agg.entry(p.name.clone()).or_insert((0, 0));
-                    e.0 += kb;
-                    e.1 += 1;
-                }
-            }
-            let mut v: Vec<(String, u64)> = swap_agg
+            };
+            let mut cpu_list: Vec<(String, f64)> = cpu_agg
                 .iter()
-                .map(|(n, (k, c))| (label(n, *c), *k))
+                .map(|(n, (v, c))| (label(n, *c), round1(*v)))
                 .collect();
-            v.sort_by(|a, b| b.1.cmp(&a.1));
-            v.truncate(5);
-            self.top_swap = v;
-        }
-        self.cached_top_cpu = m.top_cpu.clone();
-        self.cached_top_mem = m.top_mem.clone();
-        self.cached_max_thread_pct = m.max_thread_pct;
-        self.cached_max_thread_pid = m.max_thread_pid;
-        self.cached_max_thread_name = m.max_thread_name.clone();
-        self.prev_proc_ticks = self.procs.iter().map(|p| (p.pid, p.ticks)).collect();
+            cpu_list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            cpu_list.truncate(5);
+            m.top_cpu = cpu_list;
+
+            let mut mem_list: Vec<(String, u64)> = mem_agg
+                .iter()
+                .map(|(n, (v, c))| (label(n, *c), *v))
+                .collect();
+            mem_list.sort_by(|a, b| b.1.cmp(&a.1));
+            mem_list.truncate(5);
+            m.top_mem = mem_list;
+
+            // TOP SWAP: VmSwap z /proc/<pid>/status je dražší, stačí jednou za ~10 s.
+            let swap_due = self
+                .last_swap_scan
+                .map(|t| t.elapsed() >= Duration::from_secs(10))
+                .unwrap_or(true);
+            if swap_due {
+                self.last_swap_scan = Some(now);
+                let mut swap_agg: HashMap<String, (u64, u32)> = HashMap::new();
+                for p in &self.procs {
+                    if p.name.starts_with('[') {
+                        continue;
+                    }
+                    let kb = fs::read_to_string(format!("/proc/{}/status", p.pid))
+                        .ok()
+                        .and_then(|st| {
+                            st.lines()
+                                .find_map(|l| l.strip_prefix("VmSwap:"))
+                                .and_then(|v| {
+                                    v.split_whitespace()
+                                        .next()
+                                        .and_then(|x| x.parse::<u64>().ok())
+                                })
+                        })
+                        .unwrap_or(0);
+                    if kb >= 10240 {
+                        let e = swap_agg.entry(p.name.clone()).or_insert((0, 0));
+                        e.0 += kb;
+                        e.1 += 1;
+                    }
+                }
+                let mut v: Vec<(String, u64)> = swap_agg
+                    .iter()
+                    .map(|(n, (k, c))| (label(n, *c), *k))
+                    .collect();
+                v.sort_by(|a, b| b.1.cmp(&a.1));
+                v.truncate(5);
+                self.top_swap = v;
+            }
+            self.cached_top_cpu = m.top_cpu.clone();
+            self.cached_top_mem = m.top_mem.clone();
+            self.cached_max_thread_pct = m.max_thread_pct;
+            self.cached_max_thread_pid = m.max_thread_pid;
+            self.cached_max_thread_name = m.max_thread_name.clone();
+            self.prev_proc_ticks = self.procs.iter().map(|p| (p.pid, p.ticks)).collect();
         }
         self.tick += 1;
         m.top_swap = self.top_swap.clone();

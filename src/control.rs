@@ -439,6 +439,10 @@ impl Daemon {
             "\"obsidian\": {},\n",
             crate::obsidian::status_json(&self.cfg, &self.obsidian_state)
         ));
+        o.push_str(&format!(
+            "\"monitor\": {},\n",
+            crate::monitor::status_json(&self.cfg, &self.monitor_state)
+        ));
         let acts: Vec<String> = self
             .actions
             .iter()

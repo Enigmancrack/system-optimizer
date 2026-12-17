@@ -30,6 +30,7 @@ mod gpu;
 mod i18n;
 mod lsp;
 mod mcp;
+mod monitor;
 mod obsidian;
 mod ram;
 mod sampler;

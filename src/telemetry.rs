@@ -2135,6 +2135,48 @@ fn flush_with(cfg: &Config, st: &mut State) -> FlushReport {
     report
 }
 
+/// Kritický alert mimo spool: sdílí token, rozpočet i pauzy s telemetrií.
+/// Text je volající již bezpečně sestavený (žádné raw logy) a oříznutý na MAX_TEXT.
+pub fn send_critical(cfg: &Config, text: &str) -> Result<bool, String> {
+    if !cfg.telemetry_enabled {
+        return Ok(false);
+    }
+    let path = state_path(cfg);
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let mut st = State::load(&path);
+    let now = now_epoch();
+    budget_allows(cfg, &st, now)?;
+    let bound: String = text.chars().take(MAX_TEXT).collect();
+    match send_text(cfg, &mut st, &bound, false) {
+        Ok(()) => {
+            st.set("last_send", now_epoch());
+            st.set("token_state", "ok");
+            st.map.remove("last_error");
+            let _ = st.save(&path);
+            Ok(true)
+        }
+        Err(SendErr::Retry(wait, why)) => {
+            st.set("retry_after_until", now_epoch() + wait);
+            st.set("last_error", format!("{why} · pauza {wait} s"));
+            let _ = st.save(&path);
+            Err(why)
+        }
+        Err(SendErr::Fatal(reason)) => {
+            st.set("token_state", "unusable");
+            st.set("last_error", reason.clone());
+            let _ = st.save(&path);
+            Err(reason)
+        }
+        Err(SendErr::Transient(reason)) | Err(SendErr::HtmlRejected(reason)) => {
+            st.set("last_error", reason.clone());
+            let _ = st.save(&path);
+            Err(reason)
+        }
+    }
+}
+
 /// Výsledek odeslání fronty.
 #[derive(Debug, Default, Clone)]
 pub struct FlushReport {

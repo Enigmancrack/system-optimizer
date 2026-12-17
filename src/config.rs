@@ -128,6 +128,26 @@ pub struct Config {
     pub telemetry_retention_days: u64,
     /// Soft size cap for the spool, clamped to 1–1024 MB.
     pub telemetry_max_queue_mb: u64,
+    // ── Monitor (read-only detection) ────────────────────────────────────────
+    /// Cheap local detection of kernel IO errors and repeated service crashes.
+    pub monitor_enabled: bool,
+    /// Active scan interval, clamped to 5–3600 s.
+    pub monitor_interval_s: u64,
+    /// Stable backoff interval, clamped to interval and at most 86400 s.
+    pub monitor_max_interval_s: u64,
+    /// Restart count at which a service counts as repeatedly crashing (2–100).
+    pub monitor_crash_threshold: u64,
+    /// "Recent" window for reported IO errors, clamped to 60–86400 s.
+    pub monitor_window_s: u64,
+    /// Per-issue dedup cooldown for critical alerts, clamped to 60–86400 s.
+    pub monitor_alert_cooldown_s: u64,
+    /// Hard cap of critical alerts per rolling hour, clamped to 1–60.
+    pub monitor_max_alerts_per_hour: u64,
+    /// Hard cap of critical alerts per scan, clamped to 1–10.
+    pub monitor_max_alerts_per_scan: u64,
+    /// Explicit opt-in for monitor Telegram alerts; effective only together
+    /// with `telemetry_enabled`. Default false keeps the monitor fully local.
+    pub monitor_telegram_enabled: bool,
     pub sysctl: Vec<(String, String)>,
     pub watch: Vec<WatchRule>,
     pub runtime_dir: PathBuf,
@@ -382,6 +402,15 @@ impl Config {
             telemetry_queue_dir: default_queue_dir(),
             telemetry_retention_days: 7,
             telemetry_max_queue_mb: 50,
+            monitor_enabled: true,
+            monitor_interval_s: 30,
+            monitor_max_interval_s: 300,
+            monitor_crash_threshold: 3,
+            monitor_window_s: 900,
+            monitor_alert_cooldown_s: 1800,
+            monitor_max_alerts_per_hour: 4,
+            monitor_max_alerts_per_scan: 3,
+            monitor_telegram_enabled: false,
             sysctl: vec![
                 ("vm.swappiness".into(), "10".into()),
                 ("vm.vfs_cache_pressure".into(), "50".into()),
@@ -743,6 +772,55 @@ impl Config {
                     "token_cmd" => c.telemetry_token_cmd = val.to_string(),
                     _ => {}
                 },
+                "monitor" => match key {
+                    "enabled" => c.monitor_enabled = parse_bool(val, c.monitor_enabled),
+                    "interval_s" => {
+                        c.monitor_interval_s = val
+                            .parse::<u64>()
+                            .unwrap_or(c.monitor_interval_s)
+                            .clamp(5, 3600)
+                    }
+                    "max_interval_s" => {
+                        c.monitor_max_interval_s = val
+                            .parse::<u64>()
+                            .unwrap_or(c.monitor_max_interval_s)
+                            .clamp(30, 86_400)
+                    }
+                    "crash_threshold" => {
+                        c.monitor_crash_threshold = val
+                            .parse::<u64>()
+                            .unwrap_or(c.monitor_crash_threshold)
+                            .clamp(2, 100)
+                    }
+                    "window_s" => {
+                        c.monitor_window_s = val
+                            .parse::<u64>()
+                            .unwrap_or(c.monitor_window_s)
+                            .clamp(60, 86_400)
+                    }
+                    "alert_cooldown_s" => {
+                        c.monitor_alert_cooldown_s = val
+                            .parse::<u64>()
+                            .unwrap_or(c.monitor_alert_cooldown_s)
+                            .clamp(60, 86_400)
+                    }
+                    "max_alerts_per_hour" => {
+                        c.monitor_max_alerts_per_hour = val
+                            .parse::<u64>()
+                            .unwrap_or(c.monitor_max_alerts_per_hour)
+                            .clamp(1, 60)
+                    }
+                    "max_alerts_per_scan" => {
+                        c.monitor_max_alerts_per_scan = val
+                            .parse::<u64>()
+                            .unwrap_or(c.monitor_max_alerts_per_scan)
+                            .clamp(1, 10)
+                    }
+                    "telegram_enabled" => {
+                        c.monitor_telegram_enabled = parse_bool(val, c.monitor_telegram_enabled)
+                    }
+                    _ => {}
+                },
                 "auto" => match key {
                     "enabled" => c.auto_enabled = parse_bool(val, c.auto_enabled),
                     "profile" => {
@@ -880,6 +958,9 @@ impl Config {
                 }
                 _ => {}
             }
+        }
+        if c.monitor_max_interval_s < c.monitor_interval_s {
+            c.monitor_max_interval_s = c.monitor_interval_s;
         }
         c
     }
@@ -1093,5 +1174,33 @@ mod tests {
             fs::remove_file(path).unwrap();
             assert_eq!(cfg.battery_profile, expected);
         }
+    }
+
+    #[test]
+    fn monitor_section_parses_clamps_and_orders_intervals() {
+        let cfg = load_text(
+            "[monitor]\nenabled = 0\ninterval_s = 1\nmax_interval_s = 5\n\
+             crash_threshold = 99\nwindow_s = 1\nalert_cooldown_s = 999999\n\
+             max_alerts_per_hour = 0\nmax_alerts_per_scan = 99\n",
+        );
+        assert!(!cfg.monitor_enabled);
+        assert_eq!(cfg.monitor_interval_s, 5);
+        assert_eq!(cfg.monitor_max_interval_s, 30);
+        assert_eq!(cfg.monitor_crash_threshold, 99);
+        assert_eq!(cfg.monitor_window_s, 60);
+        assert_eq!(cfg.monitor_alert_cooldown_s, 86_400);
+        assert_eq!(cfg.monitor_max_alerts_per_hour, 1);
+        assert_eq!(cfg.monitor_max_alerts_per_scan, 10);
+        // max_interval nikdy nesmí být menší než interval
+        let swapped = load_text("[monitor]\ninterval_s = 120\nmax_interval_s = 40\n");
+        assert_eq!(swapped.monitor_interval_s, 120);
+        assert_eq!(swapped.monitor_max_interval_s, 120);
+        let d = Config::defaults(PathBuf::from("/tmp/so"));
+        assert!(d.monitor_enabled);
+        assert_eq!(d.monitor_interval_s, 30);
+        assert_eq!(d.monitor_max_interval_s, 300);
+        assert!(!d.monitor_telegram_enabled);
+        assert!(!load_text("[monitor]\n").monitor_telegram_enabled);
+        assert!(load_text("[monitor]\ntelegram_enabled = 1\n").monitor_telegram_enabled);
     }
 }

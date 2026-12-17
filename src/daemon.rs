@@ -117,6 +117,8 @@ pub struct Daemon {
     pub(crate) status_path: PathBuf,
     /// Poslední telemetrická zpráva — stejná se podruhé neloguje (stavová změna ano).
     pub(crate) telemetry_last_msg: Option<String>,
+    /// Monitor: adaptivní read-only detekce I/O chyb a pádů služeb.
+    pub(crate) monitor_state: crate::monitor::MonitorState,
 }
 
 impl Daemon {
@@ -145,6 +147,7 @@ impl Daemon {
                 cfg.socket_group
             );
         }
+        let monitor_state = crate::monitor::init(&cfg);
         Ok(Daemon {
             ram_state: crate::ram::init(&cfg),
             mcp_state: crate::mcp::init(&cfg),
@@ -198,6 +201,7 @@ impl Daemon {
             socket_path,
             status_path,
             telemetry_last_msg: None,
+            monitor_state,
         })
     }
 
@@ -291,6 +295,7 @@ impl Daemon {
         self.maybe_mcp();
         self.maybe_lsp();
         self.maybe_obsidian();
+        self.maybe_monitor();
         self.write_status();
         // Až po zápisu statusu: telemetrie skládá vzorek z něj.
         self.maybe_telemetry();
@@ -405,11 +410,26 @@ impl Daemon {
         }
     }
 
+    /// Monitor: levná adaptivní detekce v jednom background jobu; tick jen
+    /// neblokujícím `try_recv` vyzvedne hotový výsledek a zaloguje případné alerty.
+    fn maybe_monitor(&mut self) {
+        let now = now_epoch();
+        let logs = crate::monitor::maybe_tick(&self.cfg, &mut self.monitor_state, now);
+        for l in logs {
+            self.log(&l);
+        }
+    }
+
     /// Opt-in telemetrie: `telemetry::tick` sám pozná, jestli je vzorek na řadě
     /// (persistovaný `last_sample`, perioda `interval_s`) a vrací text jen při události —
     /// takže se neloguje každý tick. Vypnuto ⇒ okamžitý návrat: žádný zápis, žádná síť.
     fn maybe_telemetry(&mut self) {
         if !self.cfg.telemetry_enabled {
+            return;
+        }
+        // Background monitor job může posílat kritický alert a zapisovat sdílený
+        // telemetry state; pravidelný vzorek během běhu skenu přeskočíme.
+        if crate::monitor::scan_in_flight(&self.monitor_state) {
             return;
         }
         let msg = match crate::telemetry::tick(&self.cfg) {

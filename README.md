@@ -62,6 +62,8 @@ disk, and whether `gamemoderun`/`thermald` are installed. Every fact is also in
 | MCP wing | reports agent-spawned MCP servers and terminates the ones nothing owns (`so mcp`, see [docs/MCP-WING.md](docs/MCP-WING.md)) | procfs |
 | LSP wing | language servers per project (rust-analyzer, clangd, tsserver, …), RSS per project, reaps orphans and idle duplicates (`so lsp`) | procfs |
 | Obsidian wing | lowers Obsidian's priority while it is in the background, restores it on focus; reporting only, never kills or trims (`so obsidian`) | procfs, X11 for focus |
+| read-only diagnostics | `so security`, `so health`, `so alerts`, `so doctor`: firewall/AppArmor/updates, disk/temperature/memory/failed units, recent kernel I/O errors and repeated service crashes with severity and actionable advice; missing tools or privileges report unknown, never raw logs | procfs, sysfs, optional `ufw`/`nft`/`iptables`/`systemctl`/`journalctl` |
+| monitor | daemon detects new kernel I/O errors and repeated service crashes on an adaptive interval and can send deduplicated critical Telegram alerts within the telemetry budget | `journalctl`/`systemctl`, opt-in Telegram token |
 
 ## Install
 
@@ -74,6 +76,45 @@ disk, and whether `gamemoderun`/`thermald` are installed. Every fact is also in
 `install.sh` builds the daemon, installs the CLI (`so`), the config and the
 systemd unit, then enables the service. The daemon must run as root because it
 writes to sysfs.
+
+## Diagnostics and monitoring
+
+Four read-only CLI commands inspect the machine without changing anything. Each probe is
+bounded by a 5 s timeout and exits 0 even when a tool or permission is missing; such checks
+report `NEZNÁMÉ` (unknown) instead of guessing. Output never includes raw logs.
+
+```bash
+so security   # firewall (ufw/nft/iptables), AppArmor, pending updates
+so health     # disk /, CPU temperature, memory, failed units, kernel I/O errors
+so alerts     # recent kernel I/O errors and repeated crashes, with severity
+so doctor     # summary across the three plus concrete advice
+```
+
+`so health` and `so alerts` read the daemon's `status.json` and fall back to `/proc/meminfo`
+or sysfs when the daemon is not running. Severity is shown as `KRITICKÉ`, `VAROVÁNÍ`,
+`V POŘÁDKU` or `NEZNÁMÉ`.
+
+The daemon runs a cheap read-only monitor on its tick (`[monitor]` in `config.conf`):
+`journalctl -k -p err` for new kernel I/O errors in the last `window_s` seconds and
+`systemctl show --type=service -p Id,NRestarts,ActiveState` for services whose `NRestarts`
+reaches `crash_threshold`. The scan runs in a single background job (`so-monitor`), so a
+tick starts at most one scan and only collects a finished result non-blockingly; while a
+scan is in flight the regular telemetry sample is skipped. The scan is shell-free, bounded,
+and stores only counts and issue keys — no raw log text. The interval starts at
+`interval_s` (30 s by default) and backs off by doubling up to `max_interval_s` (300 s),
+resetting when something new is found. Its state lives in `runtime_dir/monitor.state`
+(mode 0600) and its summary in the status JSON `monitor` field.
+
+Critical findings can be pushed to the same Telegram chat as telemetry (`so telemetry`),
+through the shared token and send budget, but only as an explicit opt-in: both
+`[telemetry] enabled = 1` and `[monitor] telegram_enabled = 1` are required, and
+`telegram_enabled` defaults to `0`. Otherwise the monitor still records state locally and
+sends nothing; `status_json` reports the effective `telegram_enabled` value. The same issue
+is not alerted twice within `alert_cooldown_s` (1800 s), at most `max_alerts_per_scan` (3)
+per scan and `max_alerts_per_hour` (4) per hour. `[monitor]` clamps `interval_s` to 5–3600 s,
+`max_interval_s` to 30–86400 s (never below `interval_s`), `crash_threshold` to 2–100,
+`window_s` and `alert_cooldown_s` to 60–86400 s, `max_alerts_per_hour` to 1–60 and
+`max_alerts_per_scan` to 1–10.
 
 ## Quick start (Linux)
 
@@ -139,7 +180,8 @@ file that does not exist. See `docs/COMPATIBILITY.md`.
 ## Verification
 
 ```
-cargo test           56 passed
+cargo test --offline   92 passed
+bash tests/cli.sh      ok (includes offline security/health/alerts/doctor fixtures)
 cargo build --release   ok
 system-optimizerd detect --json   valid JSON on this machine
 ```

@@ -4,6 +4,47 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers
 follow [Semantic Versioning](https://semver.org/).
 
+## [4.10.0] — 2026-12-17
+
+### Added
+
+- Read-only diagnostics in `bin/system-optimizer`: `so security` (firewall ufw/nft/iptables,
+  AppArmor, pending updates via apt/apt-get/dnf/checkupdates), `so health` (disk `/`, CPU
+  temperature, memory, failed systemd units, kernel I/O errors), `so alerts` (recent kernel
+  I/O errors and repeated service crashes with severity) and `so doctor` (summary plus
+  actionable advice). Probes are bounded by 5 s timeouts, exit 0 when a tool or privilege
+  is missing and report `NEZNÁMÉ`; no raw logs are printed. Help and shell completion
+  extended.
+- Daemon monitor (`src/monitor.rs`, `[monitor]` in `config.conf`): adaptive periodic
+  detection of new kernel I/O errors (`journalctl -k -p err -o short-unix`) and repeated
+  service crashes (`systemctl show -p Id,NRestarts,ActiveState`), shell-free with bounded
+  timeouts and no raw log storage. Scans run in one background job (`so-monitor`); the
+  daemon tick starts at most one scan, collects finished results via non-blocking
+  `try_recv`, and skips the regular telemetry sample while a scan is in flight. State in
+  `runtime_dir/monitor.state` (0600), summary in the status JSON `monitor` field.
+- Critical Telegram alerts (`telemetry::send_critical`) reuse the existing opt-in token,
+  chat and send budget, and require both `[telemetry] enabled = 1` and the new explicit
+  `[monitor] telegram_enabled = 1` (default `0`). Without both, alerts stay local and are
+  only recorded in `monitor.state` / `status.json`; `status_json` reports the effective
+  `telegram_enabled`. Per-issue cooldown (`alert_cooldown_s`), hourly cap
+  (`max_alerts_per_hour`) and per-scan cap (`max_alerts_per_scan`) deduplicate and bound
+  them.
+- `[monitor]` settings with clamps and defaults: `enabled = 1`, `telegram_enabled = 0`,
+  `interval_s = 30`, `max_interval_s = 300`, `crash_threshold = 3`, `window_s = 900`,
+  `alert_cooldown_s = 1800`, `max_alerts_per_hour = 4`, `max_alerts_per_scan = 3`;
+  `max_interval_s` is always clamped to at least `interval_s`.
+- Diagnostics fixes: decimal memory `used_pct` from `status.json` is preserved (with an
+  integer fallback when missing), firewall parsing recognizes `nft`/`iptables` inbound
+  filters, crash records deduplicate `Main process exited` plus `Failed with result`,
+  journal permission errors are detected from the header even on successful reads,
+  `so doctor` never reports healthy while any area is unknown, kernel I/O checks are
+  scoped to the dmesg ring buffer, and `checkupdates` has a bounded timeout.
+- Offline CLI fixture tests for the diagnostics (ok/warn/unknown states, fake sysfs/proc,
+  fake nft/iptables, decimal memory, permission fallback, duplicate crash records,
+  IO/crash fixtures, doctor advice, no-raw-log assertions) and unit tests for monitor
+  parsers, dedup, caps, adaptive interval, background single-flight collection, Telegram
+  opt-in gating, config clamps and state roundtrip.
+
 ## [4.9.0] — 2026-12-17
 
 ### Changed

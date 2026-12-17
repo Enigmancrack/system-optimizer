@@ -44,6 +44,12 @@ PŘEHLED A ÚDRŽBA
   so telemetry [status|show|tail [n]|flush|test|on|off|export [cesta]|id [--regen]|seal|unseal --check]
                         opt-in telemetrie do Telegramu (výchozí: vypnuto)
 
+DIAGNOSTIKA (jen čtení)
+  so security           firewall, AppArmor, čekající aktualizace
+  so health             disk, teplota, paměť, selhané jednotky, IO chyby
+  so alerts             nedávné IO chyby a opakované pády služeb, závažnost
+  so doctor             souhrn stavu a konkrétní doporučení
+
 SYSTÉM
   so reload             znovu načíst konfiguraci
   so json                úplný status.json pro skripty
@@ -128,7 +134,8 @@ print("S_EPP=%s" % q(str(v("cpu", "epp") or "")))
 print("S_TEMP=%s" % q(str(num("cpu", "temp_c"))))
 print("S_TEMPOK=%s" % q("1" if v("cpu", "temp_known") else "0"))
 print("S_GPUCUR=%s" % q(str(num("gpu", "cur_mhz"))))
-print("S_MEMPC=%s" % q(str(num("mem", "used_pct"))))
+_mp = v("mem", "used_pct")
+print("S_MEMPC=%s" % q(str(_mp) if isinstance(_mp, (int, float)) and not isinstance(_mp, bool) else ""))
 print("S_MEMTOT=%s" % q(str(num("mem", "total_mb"))))
 print("S_MEMAV=%s" % q(str(num("mem", "avail_mb"))))
 print("S_SWPC=%s" % q(str(num("swap", "used_pct"))))
@@ -770,7 +777,7 @@ _so_complete() {
     local cur prev cmds
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    cmds="status watch why json version menu turbo save toggle profile auto bench hold release top ram mcp lsp obsidian log tune reload telemetry completion help"
+    cmds="status watch why json version menu turbo save toggle profile auto bench hold release top ram mcp lsp obsidian log tune reload telemetry security health alerts doctor completion help"
     case "$prev" in
         profile|hold) COMPREPLY=( $(compgen -W "eco normal performance boost" -- "$cur") ) ;;
         release) COMPREPLY=( $(compgen -W "manual auto steam mc dummynation" -- "$cur") ) ;;
@@ -1118,6 +1125,810 @@ telemetry() {
     return 1
 }
 
+# ── Read-only diagnostika: security, health, alerts, doctor ───────────
+# Nikdy nezapisuje, nesahá na socket démona a nesmí vypsat surové logy.
+DIAG_IO_WINDOW="${SO_IO_WINDOW:-24 hours ago}"
+DIAG_IO_LABEL="${SO_IO_LABEL:-24 h}"
+DIAG_CRASH_THRESHOLD="${SO_CRASH_THRESHOLD:-2}"
+DIAG_MAX_LINES="${SO_DIAG_MAX_LINES:-5000}"
+DIAG_IO_RE='I/O error|Buffer I/O|critical medium error|medium error|blk_update_request|EXT4-fs error|XFS .*error|BTRFS .*error|nvme.*(error|timeout|reset)|ata[0-9].*(failed|error)|usb .*(error|failed|reset.*fail)'
+DIAG_CRASH_RE='[A-Za-z0-9@_.:-]+\.service: (Failed with result|Failed|Scheduled restart job|core-dumped|segfault)'
+DIAG_STATUS_LOADED=0
+
+diag_run() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "${SO_DIAG_TIMEOUT:-5}" "$@"
+    else
+        return 127
+    fi
+}
+
+diag_perm_error() {
+    grep -qiE 'permission denied|operation not permitted|must be root|need to be root|requires root|you need to be root|not enough privilege|not have enough privilege|access denied|not authorized|authentication required' <<<"${1:-}"
+}
+
+diag_journal_unreadable() {
+    grep -qiE 'not seeing messages|No journal files were found|not have enough privilege|requires? root' <<<"${1:-}"
+}
+
+# Na úspěšném výstupu journalctl kontrolujeme jen úvodní hlavičku, aby se
+# text logu (např. "not seeing messages" v aplikaci) nepletl s varováním journalu.
+diag_journal_header_unreadable() {
+    local header
+    header=$(awk 'NR <= 4 {print}' <<<"${1:-}")
+    grep -qiE '^[[:space:]]*(Hint:[[:space:]]+)?You are currently not seeing messages|^[[:space:]]*No journal files were found|^[[:space:]]*journalctl: .*(Permission denied|not have enough privilege|requires? root)' <<<"$header"
+}
+
+diag_journal_error() {
+    diag_perm_error "${1:-}" || grep -qiE 'Failed to open' <<<"${1:-}" || diag_journal_unreadable "${1:-}"
+}
+
+diag_status_opt() {
+    [ "$DIAG_STATUS_LOADED" = "1" ] && return 0
+    DIAG_STATUS_LOADED=1
+    SO_ONLINE=0
+    if [ -f "$STATUS_FILE" ]; then
+        eval "$(load_status 2>/dev/null)"
+    fi
+}
+
+diag_label() {
+    case "${1:-unknown}" in
+        ok) printf 'OK' ;;
+        warn) printf 'VAROVÁNÍ' ;;
+        critical) printf 'KRITICKÉ' ;;
+        *) printf 'NEZNÁMÉ' ;;
+    esac
+}
+
+diag_severity() {
+    local s critical=0 warn=0 unknown=0
+    for s in "$@"; do
+        case "$s" in
+            critical) critical=1 ;;
+            warn) warn=1 ;;
+            unknown) unknown=1 ;;
+        esac
+    done
+    if [ "$critical" -eq 1 ]; then
+        printf 'KRITICKÉ'
+    elif [ "$warn" -eq 1 ]; then
+        printf 'VAROVÁNÍ'
+    elif [ "$unknown" -eq 1 ]; then
+        printf 'NEZNÁMÉ'
+    else
+        printf 'V POŘÁDKU'
+    fi
+}
+
+eval_firewall() {
+    FW_STATE=unknown
+    FW_DETAIL="neznámé (žádný nástroj ufw/nft/iptables)"
+    local out rc
+    if command -v ufw >/dev/null 2>&1; then
+        out=$(diag_run ufw status 2>&1); rc=$?
+        if grep -qiE '^Status: active' <<<"$out"; then
+            FW_STATE=ok; FW_DETAIL="ufw aktivní"
+        elif grep -qiE '^Status: inactive' <<<"$out"; then
+            FW_STATE=warn; FW_DETAIL="ufw vypnutý"
+        elif [ "$rc" -eq 124 ]; then
+            FW_DETAIL="neznámé (ufw vypršel časový limit)"
+        elif diag_perm_error "$out"; then
+            FW_DETAIL="neznámé (ufw: chybí oprávnění)"
+        else
+            FW_DETAIL="neznámé (ufw: stav nezjištěn)"
+        fi
+        return
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        out=$(diag_run nft list ruleset 2>&1); rc=$?
+        if [ "$rc" -eq 0 ]; then
+            if ! grep -qE '^[[:space:]]*[^[:space:]]' <<<"$out"; then
+                FW_STATE=warn; FW_DETAIL="nftables bez pravidel"
+            else
+                local nft_result
+                nft_result=$(awk '
+                    function reset_chain(name) {
+                        in_chain=1; chain=name; hook_input=0; policy="accept"; own_filter=0; jumps=""
+                    }
+                    function close_chain() {
+                        nchains++; chains[nchains]=chain
+                        ch_policy[chain]=policy; ch_filter[chain]=own_filter; ch_jumps[chain]=jumps
+                        if (hook_input) { input_found=1; inputs[ninputs++]=chain }
+                        in_chain=0
+                    }
+                    function note_rule(s) {
+                        if (s ~ /(^|[ \t;])(drop|reject)([ \t;]|$)/) own_filter=1
+                        t=s
+                        while (match(t, /(^|[ \t;])(jump|goto)[ \t]+[A-Za-z0-9_@.-]+/)) {
+                            seg=substr(t, RSTART, RLENGTH)
+                            sub(/^.*(jump|goto)[ \t]+/, "", seg)
+                            jumps=jumps " " seg
+                            t=substr(t, RSTART+RLENGTH)
+                        }
+                    }
+                    function parse_stmt(s) {
+                        if (s ~ /(^|[ \t;])hook[ \t]+input([ \t;]|$)/) hook_input=1
+                        if (s ~ /policy[ \t]+(drop|reject)([ \t;]|$)/) policy="drop"
+                        else if (s ~ /policy[ \t]+accept([ \t;]|$)/) policy="accept"
+                        if (s !~ /^[ \t]*(type[ \t]|policy[ \t])/) note_rule(s)
+                    }
+                    {
+                        line=$0
+                        if (!in_chain) {
+                            if (match(line, /^[ \t]*chain[ \t]+[^ \t{]+[ \t]*\{/)) {
+                                s=line
+                                sub(/^[ \t]*chain[ \t]+/, "", s)
+                                sub(/[ \t]*\{.*$/, "", s)
+                                reset_chain(s)
+                                rest=line; sub(/^.*\{/, "", rest)
+                                if (rest ~ /}/) {
+                                    b=substr(rest, 1, index(rest, "}")-1)
+                                    if (b != "") parse_stmt(b)
+                                    close_chain()
+                                } else if (rest != "") {
+                                    parse_stmt(rest)
+                                }
+                            }
+                            next
+                        }
+                        if (line ~ /^[ \t]*}/) { close_chain(); next }
+                        if (line ~ /^[ \t]*type[ \t]/) {
+                            parse_stmt(line)
+                            next
+                        }
+                        note_rule(line)
+                    }
+                    END {
+                        for (iter=0; iter<10; iter++) {
+                            changed=0
+                            for (i=1; i<=nchains; i++) {
+                                c=chains[i]
+                                if (c in filtered) continue
+                                if (ch_policy[c]=="drop" || ch_filter[c]==1) { filtered[c]=1; changed=1; continue }
+                                n=split(ch_jumps[c], a, " ")
+                                for (j=1; j<=n; j++) if (a[j] in filtered) { filtered[c]=1; changed=1; break }
+                            }
+                            if (!changed) break
+                        }
+                        if (!input_found) {
+                            if (nchains == 0) print "ambiguous"
+                            else print "noinput"
+                        } else {
+                            fin=0
+                            for (i=0; i<ninputs; i++) if (inputs[i] in filtered) fin=1
+                            if (fin) print "ok"
+                            else print "accept"
+                        }
+                    }
+                ' <<<"$out" 2>/dev/null)
+                case "$nft_result" in
+                    ok) FW_STATE=ok; FW_DETAIL="nftables aktivní (filtr vstupu)" ;;
+                    accept) FW_STATE=warn; FW_DETAIL="nftables INPUT bez filtru (policy accept)" ;;
+                    noinput) FW_STATE=warn; FW_DETAIL="nftables bez filtru vstupu (chybí hook input)" ;;
+                    *) FW_STATE=unknown; FW_DETAIL="neznámé (nftables: pravidla nečitelná)" ;;
+                esac
+            fi
+        elif [ "$rc" -eq 124 ]; then
+            FW_DETAIL="neznámé (nftables vypršel časový limit)"
+        elif diag_perm_error "$out"; then
+            FW_DETAIL="neznámé (nftables: chybí oprávnění)"
+        else
+            FW_DETAIL="neznámé (nftables selhalo)"
+        fi
+        return
+    fi
+    if command -v iptables >/dev/null 2>&1; then
+        out=$(diag_run iptables -S 2>&1); rc=$?
+        if [ "$rc" -eq 0 ]; then
+            local ipt_result
+            if ! grep -qE '^[[:space:]]*[^[:space:]]' <<<"$out"; then
+                FW_STATE=warn; FW_DETAIL="iptables bez pravidel"
+                return
+            fi
+            ipt_result=$(awk '
+                function note_rule(chain, s) {
+                    if (s ~ /-j[ \t]+(DROP|REJECT)([ \t]|$)/) filtered[chain]=1
+                    t=s
+                    while (match(t, /-j[ \t]+[A-Za-z0-9_.-]+/)) {
+                        seg=substr(t, RSTART, RLENGTH)
+                        sub(/^-j[ \t]+/, "", seg)
+                        jumps[chain]=jumps[chain] " " seg
+                        t=substr(t, RSTART+RLENGTH)
+                    }
+                }
+                {
+                    l=$0
+                    if (l ~ /^-P[ \t]+INPUT([ \t]|$)/) { input_seen=1; chain_names["INPUT"]=1 }
+                    if (l ~ /^-P[ \t]+[^ \t]+[ \t]+(DROP|REJECT)([ \t]|$)/) {
+                        c=l; sub(/^-P[ \t]+/, "", c); sub(/[ \t].*$/, "", c)
+                        filtered[c]=1; chain_names[c]=1
+                    }
+                    if (l ~ /^-A[ \t]+[^ \t]+/) {
+                        c=l; sub(/^-A[ \t]+/, "", c); sub(/[ \t].*$/, "", c)
+                        chain_names[c]=1
+                        if (c=="INPUT") input_seen=1
+                        note_rule(c, l)
+                    }
+                    if (l ~ /^-N[ \t]+/) {
+                        c=l; sub(/^-N[ \t]+/, "", c); sub(/[ \t].*$/, "", c)
+                        chain_names[c]=1
+                    }
+                }
+                END {
+                    for (iter=0; iter<10; iter++) {
+                        changed=0
+                        for (c in chain_names) {
+                            if (c in filtered) continue
+                            n=split(jumps[c], a, " ")
+                            for (j=1; j<=n; j++) if (a[j] in filtered) { filtered[c]=1; changed=1; break }
+                        }
+                        if (!changed) break
+                    }
+                    if (NR == 0) print "empty"
+                    else if (!input_seen) print "noinput"
+                    else if ("INPUT" in filtered) print "ok"
+                    else print "accept"
+                }
+            ' <<<"$out" 2>/dev/null)
+            case "$ipt_result" in
+                ok) FW_STATE=ok; FW_DETAIL="iptables aktivní (filtr vstupu)" ;;
+                accept) FW_STATE=warn; FW_DETAIL="iptables INPUT bez filtru (policy ACCEPT)" ;;
+                empty) FW_STATE=warn; FW_DETAIL="iptables bez pravidel" ;;
+                *) FW_STATE=unknown; FW_DETAIL="neznámé (iptables: pravidla nečitelná)" ;;
+            esac
+        elif [ "$rc" -eq 124 ]; then
+            FW_DETAIL="neznámé (iptables vypršel časový limit)"
+        elif diag_perm_error "$out"; then
+            FW_DETAIL="neznámé (iptables: chybí oprávnění)"
+        else
+            FW_DETAIL="neznámé (iptables selhalo)"
+        fi
+    fi
+}
+
+eval_apparmor() {
+    AA_STATE=unknown
+    AA_DETAIL="neznámé (aa-status není dostupné)"
+    local out rc status="" file="${SO_ROOT:-}/sys/module/apparmor/parameters/enabled"
+    if [ -r "$file" ]; then
+        IFS= read -r status < "$file" || status=""
+    fi
+    if command -v aa-status >/dev/null 2>&1; then
+        out=$(diag_run aa-status 2>&1); rc=$?
+        if [ "$rc" -eq 0 ]; then
+            local enforce complain loaded
+            enforce=$(awk '/profiles are in enforce mode/{print $1; exit}' <<<"$out")
+            complain=$(awk '/profiles are in complain mode/{print $1; exit}' <<<"$out")
+            loaded=$(awk '/profiles are loaded/{print $1; exit}' <<<"$out")
+            enforce=${enforce:-0}; complain=${complain:-0}; loaded=${loaded:-0}
+            AA_STATE=ok
+            AA_DETAIL="aktivní (${enforce} enforce, ${complain} complain, ${loaded} načteno)"
+        elif grep -qiE 'apparmor module is not loaded|not loaded|disabled' <<<"$out" || [ "$status" = "N" ]; then
+            AA_STATE=warn
+            AA_DETAIL="vypnuté"
+        elif [ "$rc" -eq 124 ]; then
+            AA_DETAIL="neznámé (aa-status vypršel časový limit)"
+        elif diag_perm_error "$out"; then
+            AA_DETAIL="neznámé (aa-status: chybí oprávnění)"
+        else
+            AA_DETAIL="neznámé (aa-status selhal)"
+        fi
+        return
+    fi
+    case "$status" in
+        Y) AA_STATE=ok; AA_DETAIL="aktivní (aa-status chybí, modul načten)" ;;
+        N) AA_STATE=warn; AA_DETAIL="vypnuté" ;;
+    esac
+}
+
+eval_updates() {
+    UP_STATE=unknown
+    UP_DETAIL="neznámé (žádný správce balíčků)"
+    local out rc total=0 sec=0
+    if command -v apt >/dev/null 2>&1; then
+        out=$(diag_run apt list --upgradable 2>/dev/null); rc=$?
+        if [ "$rc" -eq 124 ]; then
+            UP_DETAIL="neznámé (apt vypršel časový limit)"
+            return
+        fi
+        if [ "$rc" -eq 0 ]; then
+            total=$(grep -cE '^[^[:space:]/]+/[^[:space:]]+ [^[:space:]]+' <<<"$out" || true)
+            sec=$(grep -Ei '^[^[:space:]/]+/[^[:space:]]*security[^[:space:]]* ' <<<"$out" | grep -c . || true)
+            if [ "${sec:-0}" -gt 0 ]; then
+                UP_STATE=warn; UP_DETAIL="${total} čeká (${sec} bezpečnostních)"
+            elif [ "${total:-0}" -gt 0 ]; then
+                UP_STATE=warn; UP_DETAIL="${total} čeká (bezpečnostní nelze rozlišit)"
+            else
+                UP_STATE=ok; UP_DETAIL="žádné čekající aktualizace"
+            fi
+            return
+        fi
+    fi
+    if command -v apt-get >/dev/null 2>&1; then
+        out=$(diag_run apt-get -s -o Debug::NoLocking=1 upgrade 2>&1); rc=$?
+        if [ "$rc" -eq 0 ] && ! grep -qiE '^E: |Unable to locate|Could not open lock|not permitted' <<<"$out"; then
+            total=$(grep -c '^Inst ' <<<"$out" || true)
+            sec=$(grep -Ei '^Inst .*security' <<<"$out" | grep -c . || true)
+            if [ "${sec:-0}" -gt 0 ]; then
+                UP_STATE=warn; UP_DETAIL="${total} čeká (${sec} bezpečnostních)"
+            elif [ "${total:-0}" -gt 0 ]; then
+                UP_STATE=warn; UP_DETAIL="${total} čeká (bezpečnostní nelze rozlišit)"
+            else
+                UP_STATE=ok; UP_DETAIL="žádné čekající aktualizace"
+            fi
+        elif [ "$rc" -eq 124 ]; then
+            UP_DETAIL="neznámé (apt-get vypršel časový limit)"
+        elif diag_perm_error "$out" || grep -qiE 'Could not open lock|not permitted' <<<"$out"; then
+            UP_DETAIL="neznámé (apt-get: chybí oprávnění)"
+        else
+            UP_DETAIL="neznámé (apt-get selhal)"
+        fi
+        return
+    fi
+    if command -v dnf >/dev/null 2>&1; then
+        out=$(diag_run dnf -q check-update --security 2>&1); rc=$?
+        if [ "$rc" -eq 100 ]; then
+            total=$(grep -cE '^[A-Za-z0-9]' <<<"$out" || true)
+            UP_STATE=warn; UP_DETAIL="${total} bezpečnostních aktualizací čeká"
+        elif [ "$rc" -eq 0 ]; then
+            UP_STATE=ok; UP_DETAIL="žádné bezpečnostní aktualizace"
+        elif [ "$rc" -eq 124 ]; then
+            UP_DETAIL="neznámé (dnf vypršel časový limit)"
+        elif diag_perm_error "$out"; then
+            UP_DETAIL="neznámé (dnf: chybí oprávnění)"
+        else
+            UP_DETAIL="neznámé (dnf selhal)"
+        fi
+        return
+    fi
+    if command -v checkupdates >/dev/null 2>&1; then
+        out=$(diag_run checkupdates 2>&1); rc=$?
+        if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then
+            total=$(grep -cE '^[^ ]+ [^ ]+ ->' <<<"$out" || true)
+            if [ "${total:-0}" -gt 0 ]; then
+                UP_STATE=warn; UP_DETAIL="${total} čeká (bezpečnostní odděleně nejde)"
+            else
+                UP_STATE=ok; UP_DETAIL="žádné čekající aktualizace"
+            fi
+        elif [ "$rc" -eq 124 ]; then
+            UP_DETAIL="neznámé (checkupdates vypršel časový limit)"
+        elif diag_perm_error "$out"; then
+            UP_DETAIL="neznámé (checkupdates: chybí oprávnění)"
+        else
+            UP_DETAIL="neznámé (checkupdates selhalo)"
+        fi
+    fi
+}
+
+eval_disk() {
+    DISK_STATE=unknown
+    DISK_DETAIL="neznámé (df není dostupné)"
+    command -v df >/dev/null 2>&1 || return
+    local out rc pct avail
+    out=$(diag_run df -P -k / 2>/dev/null); rc=$?
+    if [ "$rc" -ne 0 ]; then
+        DISK_DETAIL="neznámé (df selhal)"
+        return
+    fi
+    pct=$(awk 'NR==2 {gsub("%", "", $5); print $5}' <<<"$out")
+    avail=$(awk 'NR==2 {printf "%.1f", $4/1048576}' <<<"$out")
+    case "$pct" in
+        ''|*[!0-9]*)
+            DISK_DETAIL="neznámé (df vrátil nečitelná data)"
+            return
+            ;;
+    esac
+    if [ "$pct" -ge 95 ]; then
+        DISK_STATE=critical
+        DISK_DETAIL="root / ${pct} % využito (${avail} GB volných)"
+    elif [ "$pct" -ge 85 ]; then
+        DISK_STATE=warn
+        DISK_DETAIL="root / ${pct} % využito (${avail} GB volných)"
+    else
+        DISK_STATE=ok
+        DISK_DETAIL="root / ${pct} % využito (${avail} GB volných)"
+    fi
+}
+
+eval_temp() {
+    TEMP_STATE=unknown
+    TEMP_DETAIL="neznámé (teplota CPU nedostupná)"
+    TEMP_C=""
+    local limit t="" f raw max="" warn
+    limit=$(conf_value general temp_limit_c 2>/dev/null) || limit=""
+    case "$limit" in ''|*[!0-9]*) limit=85 ;; esac
+    TEMP_LIMIT=$limit
+    diag_status_opt
+    if [ "${SO_ONLINE:-0}" = "1" ] && [ "${S_TEMPOK:-0}" = "1" ]; then
+        t="${S_TEMP:-}"
+    fi
+    if [ -z "$t" ]; then
+        for f in "${SO_ROOT:-}"/sys/class/thermal/thermal_zone*/temp; do
+            [ -r "$f" ] || continue
+            IFS= read -r raw < "$f" || continue
+            case "$raw" in ''|*[!0-9]*) continue ;; esac
+            [ "$raw" -gt 150000 ] && continue
+            if [ -z "$max" ] || [ "$raw" -gt "$max" ]; then
+                max="$raw"
+            fi
+        done
+        if [ -n "$max" ]; then
+            t=$(awk -v x="$max" 'BEGIN { printf "%.0f", x/1000 }')
+        fi
+    fi
+    if [ -z "$t" ]; then
+        return
+    fi
+    case "$t" in ''|*[!0-9.]*) return ;; esac
+    t=$(awk -v x="$t" 'BEGIN { printf "%.0f", x }')
+    TEMP_C="$t"
+    warn=$((limit - 5))
+    if [ "$t" -ge "$limit" ]; then
+        TEMP_STATE=critical
+    elif [ "$t" -ge "$warn" ]; then
+        TEMP_STATE=warn
+    else
+        TEMP_STATE=ok
+    fi
+    TEMP_DETAIL="${t} °C (limit ${limit} °C)"
+}
+
+eval_mem() {
+    MEM_STATE=unknown
+    MEM_DETAIL="neznámé (paměť nedostupná)"
+    local pct="" avail=""
+    diag_status_opt
+    if [ "${SO_ONLINE:-0}" = "1" ] && [ -n "${S_MEMPC:-}" ]; then
+        pct=$(awk -v x="$S_MEMPC" 'BEGIN { if (x ~ /^[0-9]+(\.[0-9]+)?$/) printf "%.0f", x; else exit 1 }' 2>/dev/null) || pct=""
+        if [ -n "$pct" ]; then
+            avail="${S_MEMAV:-}"
+        fi
+    fi
+    if [ -z "$pct" ] && [ -r "${SO_ROOT:-}/proc/meminfo" ]; then
+        local key val total=0 availkb=0
+        while read -r key val _; do
+            case "$key" in
+                MemTotal:) total="$val" ;;
+                MemAvailable:) availkb="$val" ;;
+            esac
+        done <"${SO_ROOT:-}/proc/meminfo"
+        if [ "${total:-0}" -gt 0 ] && [ "${availkb:-0}" -ge 0 ]; then
+            pct=$(awk -v t="$total" -v a="$availkb" 'BEGIN { printf "%.0f", (t-a)*100/t }')
+            avail=$((availkb / 1024))
+        fi
+    fi
+    case "$pct" in
+        ''|*[!0-9]*)
+            return
+            ;;
+    esac
+    if [ "$pct" -ge 95 ]; then
+        MEM_STATE=critical
+    elif [ "$pct" -ge 85 ]; then
+        MEM_STATE=warn
+    else
+        MEM_STATE=ok
+    fi
+    if [ -n "$avail" ]; then
+        MEM_DETAIL="${pct} % použito (${avail} MB volných)"
+    else
+        MEM_DETAIL="${pct} % použito"
+    fi
+}
+
+eval_units() {
+    UNIT_STATE=unknown
+    UNIT_COUNT=0
+    UNIT_NAMES=""
+    UNIT_DETAIL="neznámé (systemctl není dostupné)"
+    command -v systemctl >/dev/null 2>&1 || return
+    local out rc
+    out=$(diag_run systemctl --failed --no-legend --plain 2>&1); rc=$?
+    if [ "$rc" -ne 0 ] || grep -qiE 'system has not been booted|failed to connect|no such file|permission denied|not permitted' <<<"$out"; then
+        if [ "$rc" -eq 124 ]; then
+            UNIT_DETAIL="neznámé (systemctl vypršel časový limit)"
+        elif diag_perm_error "$out"; then
+            UNIT_DETAIL="neznámé (systemctl: chybí oprávnění)"
+        else
+            UNIT_DETAIL="neznámé (systemd nedostupný)"
+        fi
+        return
+    fi
+    UNIT_COUNT=$(printf '%s\n' "$out" | awk 'NF {n++} END {print n+0}')
+    UNIT_NAMES=$(printf '%s\n' "$out" | awk 'NF {if (m < 3) {printf "%s%s", sep, $1; sep=", "} m++}')
+    if [ "$UNIT_COUNT" -gt 0 ]; then
+        UNIT_STATE=warn
+        if [ "$UNIT_COUNT" -gt 3 ]; then
+            UNIT_DETAIL="${UNIT_COUNT} selhaných jednotek: ${UNIT_NAMES} …"
+        else
+            UNIT_DETAIL="${UNIT_COUNT} selhaných jednotek: ${UNIT_NAMES}"
+        fi
+    else
+        UNIT_STATE=ok
+        UNIT_DETAIL="žádné selhané jednotky"
+    fi
+}
+
+eval_io() {
+    IO_STATE=unknown
+    IO_COUNT=0
+    IO_SRC=""
+    IO_DETAIL="neznámé (kernel log není dostupný)"
+    local out rc
+    if command -v journalctl >/dev/null 2>&1; then
+        out=$(diag_run journalctl -k --since "$DIAG_IO_WINDOW" -n "$DIAG_MAX_LINES" --no-pager -o cat 2>&1); rc=$?
+        if [ "$rc" -eq 0 ] && ! diag_journal_header_unreadable "$out"; then
+            IO_SRC="journalctl"
+            IO_COUNT=$(grep -Eic "$DIAG_IO_RE" <<<"$out" || true)
+            IO_COUNT=${IO_COUNT:-0}
+            if [ "$IO_COUNT" -gt 0 ]; then
+                IO_STATE=critical
+                IO_DETAIL="${IO_COUNT} IO chyb v posledních ${DIAG_IO_LABEL} (journalctl)"
+            else
+                IO_STATE=ok
+                IO_DETAIL="žádné IO chyby v posledních ${DIAG_IO_LABEL} (journalctl)"
+            fi
+            return
+        fi
+        if [ "$rc" -eq 124 ]; then
+            IO_DETAIL="neznámé (journalctl vypršel časový limit)"
+        elif diag_journal_error "$out"; then
+            IO_DETAIL="neznámé (journalctl: chybí oprávnění k systémovému journalu)"
+        fi
+    fi
+    if command -v dmesg >/dev/null 2>&1; then
+        out=$(set -o pipefail; diag_run dmesg 2>&1 | tail -n "$DIAG_MAX_LINES"); rc=$?
+        if [ "$rc" -eq 0 ]; then
+            IO_SRC="dmesg"
+            IO_COUNT=$(grep -Eic "$DIAG_IO_RE" <<<"$out" || true)
+            IO_COUNT=${IO_COUNT:-0}
+            if [ "$IO_COUNT" -gt 0 ]; then
+                IO_STATE=critical
+                IO_DETAIL="${IO_COUNT} IO chyb na konci kernel ring bufferu (dmesg)"
+            else
+                IO_STATE=ok
+                IO_DETAIL="žádné IO chyby na konci kernel ring bufferu (dmesg)"
+            fi
+            return
+        fi
+        if [ "$rc" -eq 124 ]; then
+            IO_DETAIL="neznámé (dmesg vypršel časový limit)"
+        elif diag_perm_error "$out"; then
+            IO_DETAIL="neznámé (dmesg: chybí oprávnění)"
+        fi
+    fi
+}
+
+eval_crashes() {
+    CRASH_STATE=unknown
+    CRASH_REPEATED=0
+    CRASH_SINGLE=0
+    CRASH_NAMES=""
+    CRASH_DETAIL="neznámé (journal služeb není dostupný)"
+    local out rc units journal_note=""
+    if command -v journalctl >/dev/null 2>&1; then
+        out=$(diag_run journalctl --since "$DIAG_IO_WINDOW" -p err -n "$DIAG_MAX_LINES" --no-pager -o short-unix 2>&1); rc=$?
+        if [ "$rc" -eq 0 ] && ! diag_journal_header_unreadable "$out"; then
+            units=$(printf '%s\n' "$out" \
+                | grep -oE "$DIAG_CRASH_RE" \
+                | sed 's/:.*//' \
+                | sort | uniq -c | sort -rn || true)
+            CRASH_REPEATED=$(awk -v t="$DIAG_CRASH_THRESHOLD" '$1 >= t {n++} END {print n+0}' <<<"$units")
+            CRASH_SINGLE=$(awk '$1 >= 1 {n++} END {print n+0}' <<<"$units")
+            CRASH_NAMES=$(awk -v t="$DIAG_CRASH_THRESHOLD" '$1 >= t {if (m < 5) {printf "%s%s (%s×)", sep, $2, $1; sep=", "; m++}}' <<<"$units")
+            if [ "$CRASH_REPEATED" -gt 0 ]; then
+                CRASH_STATE=critical
+                CRASH_DETAIL="${CRASH_REPEATED} opakovaně padající služby v posledních ${DIAG_IO_LABEL}: ${CRASH_NAMES}"
+            elif [ "$CRASH_SINGLE" -gt 0 ]; then
+                CRASH_STATE=warn
+                CRASH_DETAIL="${CRASH_SINGLE} služeb s chybou v posledních ${DIAG_IO_LABEL} (bez opakování)"
+            else
+                CRASH_STATE=ok
+                CRASH_DETAIL="žádné opakované pády služeb v posledních ${DIAG_IO_LABEL}"
+            fi
+            return
+        fi
+        if [ "$rc" -eq 124 ]; then
+            CRASH_DETAIL="neznámé (journalctl vypršel časový limit)"
+            journal_note="journalctl vypršel časový limit"
+        elif diag_journal_error "$out"; then
+            CRASH_DETAIL="neznámé (journalctl: chybí oprávnění)"
+            journal_note="journalctl: chybí oprávnění"
+        fi
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        out=$(diag_run systemctl --failed --no-legend --plain 2>&1); rc=$?
+        if [ "$rc" -eq 0 ] && ! diag_perm_error "$out" \
+            && ! grep -qiE 'system has not been booted|failed to connect|no such file' <<<"$out"; then
+            CRASH_SINGLE=$(printf '%s\n' "$out" | awk 'NF {n++} END {print n+0}')
+            CRASH_REPEATED=0
+            CRASH_NAMES=""
+            local sep="" unit restarts checked=0
+            while read -r unit _; do
+                [ -n "${unit:-}" ] || continue
+                [ "$checked" -lt 32 ] || break
+                checked=$((checked + 1))
+                restarts=$(diag_run systemctl show -p NRestarts --value "$unit" 2>/dev/null) || restarts=""
+                case "$restarts" in ''|*[!0-9]*) restarts=0 ;; esac
+                if [ "$restarts" -ge "$DIAG_CRASH_THRESHOLD" ]; then
+                    CRASH_REPEATED=$((CRASH_REPEATED + 1))
+                    if [ "$CRASH_REPEATED" -le 5 ]; then
+                        CRASH_NAMES="${CRASH_NAMES}${sep}${unit} (${restarts}×)"
+                        sep=", "
+                    fi
+                fi
+            done <<<"$out"
+            if [ "$CRASH_REPEATED" -gt 0 ]; then
+                CRASH_STATE=critical
+                CRASH_DETAIL="${CRASH_REPEATED} opakovaně padající služby: ${CRASH_NAMES}"
+            elif [ "$CRASH_SINGLE" -gt 0 ]; then
+                CRASH_STATE=warn
+                CRASH_DETAIL="${CRASH_SINGLE} selhaných služeb (opakování bez journalu neověřitelné)"
+            else
+                CRASH_STATE=unknown
+                if [ -n "$journal_note" ]; then
+                    CRASH_DETAIL="neznámé (${journal_note}; žádné selhané jednotky)"
+                else
+                    CRASH_DETAIL="neznámé (journal nedostupný; žádné selhané jednotky)"
+                fi
+            fi
+        fi
+    fi
+}
+
+diag_eval_all() {
+    eval_firewall
+    eval_apparmor
+    eval_updates
+    eval_disk
+    eval_temp
+    eval_mem
+    eval_units
+    eval_io
+    eval_crashes
+}
+
+show_security_content() {
+    eval_firewall
+    eval_apparmor
+    eval_updates
+    printf 'Firewall   : %s — %s\n' "$(diag_label "$FW_STATE")" "$FW_DETAIL"
+    printf 'AppArmor   : %s — %s\n' "$(diag_label "$AA_STATE")" "$AA_DETAIL"
+    printf 'Aktualizace: %s — %s\n' "$(diag_label "$UP_STATE")" "$UP_DETAIL"
+    printf '\nStav: %s\n' "$(diag_severity "$FW_STATE" "$AA_STATE" "$UP_STATE")"
+}
+
+show_security() {
+    panel "BEZPEČNOST" show_security_content
+}
+
+show_health_content() {
+    eval_disk
+    eval_temp
+    eval_mem
+    eval_units
+    eval_io
+    printf 'Disk     : %s — %s\n' "$(diag_label "$DISK_STATE")" "$DISK_DETAIL"
+    printf 'Teplota  : %s — %s\n' "$(diag_label "$TEMP_STATE")" "$TEMP_DETAIL"
+    printf 'Paměť    : %s — %s\n' "$(diag_label "$MEM_STATE")" "$MEM_DETAIL"
+    printf 'Jednotky : %s — %s\n' "$(diag_label "$UNIT_STATE")" "$UNIT_DETAIL"
+    printf 'IO chyby : %s — %s\n' "$(diag_label "$IO_STATE")" "$IO_DETAIL"
+    printf '\nStav: %s\n' "$(diag_severity "$DISK_STATE" "$TEMP_STATE" "$MEM_STATE" "$UNIT_STATE" "$IO_STATE")"
+}
+
+show_health() {
+    panel "ZDRAVÍ SYSTÉMU" show_health_content
+}
+
+show_alerts_content() {
+    eval_io
+    eval_crashes
+    local sev
+    sev=$(diag_severity "$IO_STATE" "$CRASH_STATE")
+    printf 'Stav     : %s\n' "$sev"
+    printf 'IO chyby : %s — %s\n' "$(diag_label "$IO_STATE")" "$IO_DETAIL"
+    printf 'Pády     : %s — %s\n' "$(diag_label "$CRASH_STATE")" "$CRASH_DETAIL"
+    if [ "$sev" = "KRITICKÉ" ]; then
+        printf '\nDoporučení: zkontrolujte SMART disků (smartctl -a <zařízení>) a stav služeb (systemctl status <služba>).\n'
+    elif [ "$sev" = "VAROVÁNÍ" ]; then
+        printf '\nDoporučení: sledujte stav služeb a případné IO chyby (so doctor).\n'
+    fi
+}
+
+show_alerts() {
+    panel "UPOZORNĚNÍ" show_alerts_content
+}
+
+show_doctor_content() {
+    diag_eval_all
+    local overall advice=0
+    overall=$(diag_severity "$FW_STATE" "$AA_STATE" "$UP_STATE" "$DISK_STATE" "$TEMP_STATE" "$MEM_STATE" "$UNIT_STATE" "$IO_STATE" "$CRASH_STATE")
+    printf 'Celkový stav: %s\n\n' "$overall"
+    printf 'Bezpečnost : firewall %s (%s), AppArmor %s, aktualizace %s\n' \
+        "$(diag_label "$FW_STATE")" "$FW_DETAIL" "$(diag_label "$AA_STATE")" "$(diag_label "$UP_STATE")"
+    printf 'Zdraví     : disk %s (%s), teplota %s (%s), paměť %s (%s)\n' \
+        "$(diag_label "$DISK_STATE")" "$DISK_DETAIL" "$(diag_label "$TEMP_STATE")" "$TEMP_DETAIL" \
+        "$(diag_label "$MEM_STATE")" "$MEM_DETAIL"
+    printf 'Služby     : jednotky %s (%s), IO chyby %s (%s), pády %s (%s)\n' \
+        "$(diag_label "$UNIT_STATE")" "$UNIT_DETAIL" "$(diag_label "$IO_STATE")" "$IO_DETAIL" \
+        "$(diag_label "$CRASH_STATE")" "$CRASH_DETAIL"
+    printf '\nDoporučení:\n'
+    case "$FW_STATE" in
+        warn)
+            printf '  - Zapněte firewall (ufw enable nebo nftables pravidla).\n'
+            advice=$((advice + 1))
+            ;;
+        unknown)
+            if grep -qE 'nástroj|není dostupné' <<<"$FW_DETAIL"; then
+                printf '  - Nainstalujte firewall (ufw nebo nftables) a ověřte jeho stav.\n'
+            else
+                printf '  - Ověřte stav firewallu s dostatečnými oprávněními (ufw status / nft list ruleset).\n'
+            fi
+            advice=$((advice + 1))
+            ;;
+    esac
+    case "$AA_STATE" in
+        warn)
+            printf '  - Zapněte AppArmor (systemctl enable --now apparmor).\n'
+            advice=$((advice + 1))
+            ;;
+    esac
+    case "$UP_STATE" in
+        warn)
+            printf '  - Nainstalujte aktualizace (zejména bezpečnostní: sudo apt upgrade).\n'
+            advice=$((advice + 1))
+            ;;
+    esac
+    case "$DISK_STATE" in
+        warn | critical)
+            printf '  - Uvolněte místo na disku (df -h / a odstraňte velké soubory).\n'
+            advice=$((advice + 1))
+            ;;
+    esac
+    case "$TEMP_STATE" in
+        warn | critical)
+            printf '  - Snižte teplotu CPU (limit %s °C): zkontrolujte chlazení nebo použijte so profile eco.\n' "${TEMP_LIMIT:-85}"
+            advice=$((advice + 1))
+            ;;
+    esac
+    case "$MEM_STATE" in
+        warn | critical)
+            printf '  - Uvolněte paměť: so ram now nebo zavřete náročné aplikace.\n'
+            advice=$((advice + 1))
+            ;;
+    esac
+    case "$UNIT_STATE" in
+        warn)
+            printf '  - Prozkoumejte selhané jednotky (systemctl status <jednotka>).\n'
+            advice=$((advice + 1))
+            ;;
+    esac
+    case "$IO_STATE" in
+        critical)
+            printf '  - Zkontrolujte disk (smartctl -a <zařízení>) a zajistěte zálohu dat.\n'
+            advice=$((advice + 1))
+            ;;
+    esac
+    case "$CRASH_STATE" in
+        critical)
+            printf '  - Prozkoumejte opakovaně padající služby (systemctl status <služba>, journalctl -u <služba>).\n'
+            advice=$((advice + 1))
+            ;;
+    esac
+    if [ "$advice" -eq 0 ]; then
+        if [ "$overall" = "V POŘÁDKU" ]; then
+            printf '  - Žádné akutní problémy; systém je v pořádku.\n'
+        else
+            printf '  - Část diagnostiky je NEZNÁMÁ: spusťte so doctor s dostatečnými oprávněními a nainstalujte chybějící nástroje (journalctl, systemctl, df).\n'
+        fi
+    fi
+}
+
+show_doctor() {
+    panel "DOCTOR" show_doctor_content
+}
+
 case "${1:-status}" in
     status | "") if [ $# -eq 0 ] && [ -t 1 ] && [ -t 0 ]; then menu; else need_status; render; fi ;;
     menu | ui) menu ;;
@@ -1216,6 +2027,30 @@ case "${1:-status}" in
         esac
         ;;
     why) show_why ;;
+    security)
+        case "${2:-status}" in
+            help | -h | --help) usage ;;
+            *) show_security ;;
+        esac
+        ;;
+    health)
+        case "${2:-status}" in
+            help | -h | --help) usage ;;
+            *) show_health ;;
+        esac
+        ;;
+    alerts)
+        case "${2:-status}" in
+            help | -h | --help) usage ;;
+            *) show_alerts ;;
+        esac
+        ;;
+    doctor)
+        case "${2:-status}" in
+            help | -h | --help) usage ;;
+            *) show_doctor ;;
+        esac
+        ;;
     json | raw) show_json ;;
     version | -V | --version)
         if command -v system-optimizerd >/dev/null 2>&1; then
