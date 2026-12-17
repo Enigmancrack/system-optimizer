@@ -20,6 +20,9 @@ pub struct WatchRule {
 #[derive(Clone)]
 pub struct Config {
     pub interval_ms: u64,
+    pub proc_idle_interval_ms: u64,
+    pub proc_active_interval_ms: u64,
+    pub proc_activity_pct: f64,
     pub default_profile: String,
     pub normalize_on_start: bool,
     pub dry_run: bool,
@@ -249,7 +252,10 @@ impl Config {
     /// Vestavěné výchozí hodnoty (použijí se i při chybějícím configu).
     pub fn defaults(runtime_dir: PathBuf) -> Config {
         Config {
-            interval_ms: 500,
+            interval_ms: 1000,
+            proc_idle_interval_ms: 15000,
+            proc_active_interval_ms: 5000,
+            proc_activity_pct: 8.0,
             default_profile: "normal".to_string(),
             normalize_on_start: true,
             dry_run: false,
@@ -443,6 +449,24 @@ impl Config {
                             .parse::<u64>()
                             .unwrap_or(c.interval_ms)
                             .clamp(100, 60000)
+                    }
+                    "proc_idle_interval_ms" => {
+                        c.proc_idle_interval_ms = val
+                            .parse::<u64>()
+                            .unwrap_or(c.proc_idle_interval_ms)
+                            .clamp(500, 300000)
+                    }
+                    "proc_active_interval_ms" => {
+                        c.proc_active_interval_ms = val
+                            .parse::<u64>()
+                            .unwrap_or(c.proc_active_interval_ms)
+                            .clamp(100, 10000)
+                    }
+                    "proc_activity_pct" => {
+                        c.proc_activity_pct = val
+                            .parse::<f64>()
+                            .unwrap_or(c.proc_activity_pct)
+                            .clamp(0.5, 100.0)
                     }
                     "default_profile" => {
                         if crate::sysfs::valid_profile(val) {

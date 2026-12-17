@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::sysfs::{
@@ -72,9 +72,17 @@ pub struct Sampler {
     rapl_max: u64,
     prev_proc_ticks: HashMap<i32, u64>,
     prev_thread: HashMap<(i32, u64), u64>,
+    proc_names: HashMap<i32, (String, String, String)>,
     prev_disk: Option<(u64, u64)>,
     prev_net: Option<(u64, u64)>,
     prev_time: Option<Instant>,
+    last_proc_scan: Option<Instant>,
+    last_swap_scan: Option<Instant>,
+    cached_top_cpu: Vec<(String, f64)>,
+    cached_top_mem: Vec<(String, u64)>,
+    cached_max_thread_pct: f64,
+    cached_max_thread_pid: i32,
+    cached_max_thread_name: String,
     pub procs: Vec<ProcInfo>,
     fake_temp: Option<f64>,
     tick: u64,
@@ -91,9 +99,17 @@ impl Sampler {
             rapl_max: read_u64("/sys/class/powercap/intel-rapl:0/max_energy_range_uj"),
             prev_proc_ticks: HashMap::new(),
             prev_thread: HashMap::new(),
+            proc_names: HashMap::new(),
             prev_disk: None,
             prev_net: None,
             prev_time: None,
+            last_proc_scan: None,
+            last_swap_scan: None,
+            cached_top_cpu: Vec::new(),
+            cached_top_mem: Vec::new(),
+            cached_max_thread_pct: 0.0,
+            cached_max_thread_pid: 0,
+            cached_max_thread_name: String::new(),
             procs: Vec::new(),
             tick: 0,
             top_swap: Vec::new(),
@@ -103,7 +119,7 @@ impl Sampler {
         }
     }
 
-    pub fn sample(&mut self, cfg: &Config) -> Metrics {
+    pub fn sample(&mut self, cfg: &Config, force_procs: bool) -> Metrics {
         let now = Instant::now();
         let dt = self
             .prev_time
@@ -314,8 +330,31 @@ impl Sampler {
             self.prev_net = Some((rx, tx));
         }
 
-        // --- procesy ---
-        self.procs = scan_procs();
+        // --- procesy (adaptivní: těžký /proc sken jen když je potřeba) ---
+        let proc_dt = self
+            .last_proc_scan
+            .map(|t| now.duration_since(t).as_secs_f64())
+            .unwrap_or(dt)
+            .max(0.05);
+        let since_scan_ms = self
+            .last_proc_scan
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(u64::MAX);
+        let active = m.cpu_pct >= cfg.proc_activity_pct || m.max_core_pct >= 30.0;
+        let heavy = force_procs
+            || self.last_proc_scan.is_none()
+            || since_scan_ms >= cfg.proc_idle_interval_ms
+            || (active && since_scan_ms >= cfg.proc_active_interval_ms);
+        if !heavy {
+            m.max_thread_pct = self.cached_max_thread_pct;
+            m.max_thread_pid = self.cached_max_thread_pid;
+            m.max_thread_name = self.cached_max_thread_name.clone();
+            m.top_cpu = self.cached_top_cpu.clone();
+            m.top_mem = self.cached_top_mem.clone();
+        }
+        if heavy {
+        self.last_proc_scan = Some(now);
+        self.procs = scan_procs(&mut self.proc_names);
         // Agregace podle jména: 3× stockfish = jedna řádka "stockfish ×3".
         let mut cpu_agg: HashMap<String, (f64, u32)> = HashMap::new();
         let mut mem_agg: HashMap<String, (u64, u32)> = HashMap::new();
@@ -333,7 +372,7 @@ impl Sampler {
                 e.1 += 1;
             }
             if let Some(prev) = self.prev_proc_ticks.get(&p.pid) {
-                let pct = p.ticks.saturating_sub(*prev) as f64 / dt; // ticks/s ≈ % jednoho jádra
+                let pct = p.ticks.saturating_sub(*prev) as f64 / proc_dt; // ticks/s ≈ % jednoho jádra
                 p.cpu_pct = round1(pct);
                 if pct >= 0.5 {
                     let e = cpu_agg.entry(p.name.clone()).or_insert((0.0, 0));
@@ -350,7 +389,7 @@ impl Sampler {
                             .get(&(p.pid, tid))
                             .copied()
                             .unwrap_or(ticks);
-                        let tp = ticks.saturating_sub(prev) as f64 / dt;
+                        let tp = ticks.saturating_sub(prev) as f64 / proc_dt;
                         if tp > max_thread {
                             max_thread = tp;
                             max_thread_pid = p.pid;
@@ -389,7 +428,12 @@ impl Sampler {
         m.top_mem = mem_list;
 
         // TOP SWAP: VmSwap z /proc/<pid>/status je dražší, stačí jednou za ~10 s.
-        if self.tick.is_multiple_of(20) {
+        let swap_due = self
+            .last_swap_scan
+            .map(|t| t.elapsed() >= Duration::from_secs(10))
+            .unwrap_or(true);
+        if swap_due {
+            self.last_swap_scan = Some(now);
             let mut swap_agg: HashMap<String, (u64, u32)> = HashMap::new();
             for p in &self.procs {
                 if p.name.starts_with('[') {
@@ -421,16 +465,21 @@ impl Sampler {
             v.truncate(5);
             self.top_swap = v;
         }
+        self.cached_top_cpu = m.top_cpu.clone();
+        self.cached_top_mem = m.top_mem.clone();
+        self.cached_max_thread_pct = m.max_thread_pct;
+        self.cached_max_thread_pid = m.max_thread_pid;
+        self.cached_max_thread_name = m.max_thread_name.clone();
+        self.prev_proc_ticks = self.procs.iter().map(|p| (p.pid, p.ticks)).collect();
+        }
         self.tick += 1;
         m.top_swap = self.top_swap.clone();
-
-        self.prev_proc_ticks = self.procs.iter().map(|p| (p.pid, p.ticks)).collect();
         self.prev_time = Some(now);
         m
     }
 }
 
-fn scan_procs() -> Vec<ProcInfo> {
+fn scan_procs(cache: &mut HashMap<i32, (String, String, String)>) -> Vec<ProcInfo> {
     let mut out = Vec::with_capacity(256);
     let rd = match fs::read_dir("/proc") {
         Ok(r) => r,
@@ -459,25 +508,30 @@ fn scan_procs() -> Vec<ProcInfo> {
         let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
         let utime: u64 = rest.get(11).and_then(|x| x.parse().ok()).unwrap_or(0);
         let stime: u64 = rest.get(12).and_then(|x| x.parse().ok()).unwrap_or(0);
-        let rss_kb = fs::read_to_string(format!("{base}/statm"))
-            .ok()
-            .and_then(|v| {
-                v.split_whitespace()
-                    .nth(1)
-                    .and_then(|x| x.parse::<u64>().ok())
-            })
-            .map(|pages| pages * 4)
-            .unwrap_or(0);
-        let raw = fs::read(format!("{base}/cmdline")).ok().unwrap_or_default();
-        let cmdline = if raw.is_empty() {
-            comm.clone()
-        } else {
-            String::from_utf8_lossy(&raw)
-                .replace('\0', " ")
-                .trim()
-                .to_string()
+        // RSS je přímo v /proc/<pid>/stat (pole 24, stránky); statm číst nemusíme.
+        let rss_kb = rest
+            .get(21)
+            .and_then(|x| x.parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(4);
+        // cmdline se mění jen při execu → cache podle (pid, comm).
+        let (cmdline, name) = match cache.get(&pid) {
+            Some((c, cl, nm)) if c == &comm => (cl.clone(), nm.clone()),
+            _ => {
+                let raw = fs::read(format!("{base}/cmdline")).ok().unwrap_or_default();
+                let cmdline = if raw.is_empty() {
+                    comm.clone()
+                } else {
+                    String::from_utf8_lossy(&raw)
+                        .replace('\0', " ")
+                        .trim()
+                        .to_string()
+                };
+                let name = display_name(&cmdline, &comm);
+                cache.insert(pid, (comm.clone(), cmdline.clone(), name.clone()));
+                (cmdline, name)
+            }
         };
-        let name = display_name(&cmdline, &comm);
         out.push(ProcInfo {
             pid,
             name,
@@ -487,6 +541,8 @@ fn scan_procs() -> Vec<ProcInfo> {
             cpu_pct: 0.0,
         });
     }
+    // Ukliď cache mrtvých PID (PID se časem recyklují).
+    cache.retain(|pid, _| out.iter().any(|p| p.pid == *pid));
     out
 }
 

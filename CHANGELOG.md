@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers
 follow [Semantic Versioning](https://semver.org/).
 
+## [4.9.0] — 2026-12-17
+
+### Changed
+
+- Daemon main loop is event-driven: `poll(2)` on the control socket with a tick-deadline
+  timeout instead of a 50 ms sleep loop (no idle wakeups).
+- Adaptive sampling: light tick every 1000 ms (CPU/temp/RAM/PSI), full `/proc` process scan
+  only every 5 s under load / 15 s idle (configurable via `proc_idle_interval_ms`,
+  `proc_active_interval_ms`, `proc_activity_pct`). Process scan reads RSS directly from
+  `/proc/<pid>/stat` and caches cmdline/name per PID.
+- Auto-boost detects single-thread load from cheap `/proc/stat` `max_core_pct` (proc scan
+  no longer drives boost entry).
+
 ## [4.8.0] — 2026-12-14
 
 ### Changed

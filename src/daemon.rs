@@ -5,7 +5,19 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+const POLLIN: i16 = 0x0001;
+extern "C" {
+    fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+}
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -198,7 +210,7 @@ impl Daemon {
         if gpu_cards.is_empty() && !crate::gpu::nvidia_present() {
             self.log("gpu: žádná karta — GPU ovládání se přeskakuje");
         }
-        self.metrics = self.sampler.sample(&self.cfg);
+        self.metrics = self.sampler.sample(&self.cfg, true);
         self.update_watch_holds();
         self.update_thermal();
         self.update_auto_hold();
@@ -240,18 +252,32 @@ impl Daemon {
                 self.reload();
             }
             self.drain_socket();
-            if last_tick.elapsed() >= Duration::from_millis(self.cfg.interval_ms) {
+            let interval = Duration::from_millis(self.cfg.interval_ms);
+            if last_tick.elapsed() >= interval {
                 last_tick = Instant::now();
                 self.tick();
+                continue;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            // Čekej na socket událost nebo další tik (žádné 50ms probouzení).
+            let remaining = interval.saturating_sub(last_tick.elapsed());
+            let timeout_ms = remaining.as_millis().min(1000) as i32;
+            let mut pfd = PollFd {
+                fd: self.listener.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            };
+            // EINTR (signál) jen ukončí čekání; STOP/RELOAD se řeší na začátku smyčky.
+            unsafe {
+                poll(&mut pfd, 1, timeout_ms);
+            }
         }
         self.shutdown();
         Ok(())
     }
 
     fn tick(&mut self) {
-        self.metrics = self.sampler.sample(&self.cfg);
+        // Sken procesů řídí sampler adaptivně; auto_boost využívá levný max_core.
+        self.metrics = self.sampler.sample(&self.cfg, false);
         self.update_watch_holds();
         self.update_thermal();
         self.update_auto_hold();
@@ -469,7 +495,9 @@ impl Daemon {
             return;
         }
         let now = Instant::now();
+        // max_core je zdarma z /proc/stat; nezávisí na (throttlovaném) skenu procesů.
         let busy = self.ema_cpu >= self.cfg.auto_enter_pct
+            || self.ema_core >= self.cfg.auto_enter_core_pct
             || self.ema_thread >= self.cfg.auto_enter_core_pct;
         let held = self.holds.contains_key("auto");
         // Adaptivní klidová hladina: učí se, jak vypadá „nečinný“ stroj.
